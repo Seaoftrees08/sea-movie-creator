@@ -232,6 +232,9 @@ pub struct AiSessionRecord {
     /// エージェントプラグインが保持・更新する構造化メモリ（解析済み画像要約や最新設計等）。
     #[serde(default)]
     pub agent_memory: Value,
+    /// ホストが正本として管理する確定制作要件（旧セッション JSON 互換）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_brief: Option<crate::ai::creative_brief::CreativeBrief>,
     /// このセッションで累積されたトークン使用量・コスト（旧セッション JSON 互換）。
     #[serde(default)]
     pub session_usage: AiSessionUsage,
@@ -660,6 +663,7 @@ mod tests {
             }],
             pending_question: None,
             agent_memory: json!({"analyzed_count": 12}),
+            confirmed_brief: None,
             session_usage: AiSessionUsage::default(),
         };
         store.save_session(&rec1)?;

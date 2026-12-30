@@ -119,3 +119,78 @@ fn q0_regression_cases_capture_instruction_deviations() -> Result<(), Box<dyn st
     assert!(!codes.contains(&"required_asset_missing"));
     Ok(())
 }
+
+#[test]
+fn q0_measures_actual_mock_llm_call_count_deterministically()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use sea_movie_creator::ai::agent_host::{
+        AgentHostEvent, AgentPluginRegistry, AgentSessionRunner, AgentSessionStartConfig,
+    };
+    use sea_movie_creator::ai::provider::{
+        AgentRuntimeSettings, AiAgentTurnResponse, AiApprovalMode, AiProviderKind, AiThinkingLevel,
+    };
+    use sea_movie_creator::ai::providers::mock::MockAiProvider;
+
+    let dir = TempDirGuard::new("q0_llm_count")?;
+    write_test_png(&dir.0.join("photo_01.png"), 640, 360)?;
+    write_test_png(&dir.0.join("photo_forbidden.png"), 640, 360)?;
+    write_wav_silence_48k_stereo(&dir.0.join("bgm.wav"), 6)?;
+    let doc = compile_to_doc(&dir.0, &build_fixed_blueprint(&dir.0, true))?;
+
+    let director = AgentPluginRegistry::discover_default()
+        .find_by_id("sea.agent.director")
+        .cloned()
+        .ok_or("sea.agent.director plugin not found")?;
+
+    let mut run_metrics = Vec::new();
+    for run_idx in 0..2_u32 {
+        let llm_calls = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&llm_calls);
+        let provider = Arc::new(MockAiProvider::with_agent_handler(move |_req| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            Ok(AiAgentTurnResponse {
+                text: Some("確認しました".to_owned()),
+                thinking_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+                model: "mock-v1".to_owned(),
+                finish_reason: Some("stop".to_owned()),
+                usage: None,
+            })
+        }));
+        let runner = AgentSessionRunner::start(AgentSessionStartConfig {
+            plugin: director.clone(),
+            session_id: format!("sess_q0_llm_{run_idx}"),
+            goal: "構成を確認して".to_owned(),
+            resume: false,
+            attached_folders: Vec::new(),
+            attached_clips: Vec::new(),
+            base_document: doc.clone(),
+            timeline_summary: "slides=2".to_owned(),
+            agent_memory: serde_json::json!({}),
+            provider,
+            provider_kind: AiProviderKind::Mock,
+            model_name: "mock-v1".to_owned(),
+            thinking_level: AiThinkingLevel::Auto,
+            approval_mode: AiApprovalMode::Manual,
+            runtime_settings: AgentRuntimeSettings::default(),
+            tool_registry: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+            confirmed_brief: None,
+        })?;
+        super::recv_runner_until(&runner, Duration::from_secs(15), |ev| {
+            matches!(ev, AgentHostEvent::Proposal { .. }).then_some(())
+        })?;
+        runner.shutdown();
+        let actual_calls = llm_calls.load(Ordering::Acquire);
+        assert!(actual_calls > 0);
+        run_metrics.push(measure_document_metrics(&doc, actual_calls, 0, 0));
+    }
+
+    assert_eq!(run_metrics[0], run_metrics[1]);
+    Ok(())
+}

@@ -441,6 +441,8 @@ pub struct AiChatState {
     pub pending_tool_approval: Option<PendingAgentToolApproval>,
     /// 常駐エージェントの永続メモリ（画像解析キャッシュ・前回設計等）。
     pub agent_memory: Value,
+    /// ホストが正本として保有・永続化する確定制作要件（任意）。
+    pub confirmed_brief: Option<crate::ai::creative_brief::CreativeBrief>,
     /// 現在セッションで累積されたトークン・概算コスト利用量。
     pub session_usage: AiSessionUsage,
     /// ステップ上限・最小呼出間隔・Vision 設定。
@@ -537,6 +539,7 @@ impl Default for AiChatState {
             ask_field_values: BTreeMap::new(),
             pending_tool_approval: None,
             agent_memory: json!({}),
+            confirmed_brief: None,
             session_usage: AiSessionUsage::default(),
             runtime_settings: AgentRuntimeSettings::default(),
             user_settings: AiUserSettings::default(),
@@ -879,6 +882,7 @@ impl AiChatState {
                 .collect(),
             pending_question: self.pending_question.clone(),
             agent_memory: self.agent_memory.clone(),
+            confirmed_brief: self.confirmed_brief.clone(),
             session_usage: self.session_usage.clone(),
         };
         if store.save_session(&rec).is_ok() {
@@ -1754,6 +1758,7 @@ impl AppController {
                     self.ai_chat.approval_mode,
                     self.ai_chat.runtime_settings.clone(),
                 )
+                .and_then(|()| runner.set_confirmed_brief(self.ai_chat.confirmed_brief.clone()))
                 .and_then(|()| {
                     runner.send_follow_up(
                         trimmed.to_owned(),
@@ -1791,6 +1796,7 @@ impl AppController {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
+            confirmed_brief: self.ai_chat.confirmed_brief.clone(),
         };
         let runner = AgentSessionRunner::start(cfg).map_err(|err| err.to_string())?;
         self.ai_chat.active_agent = Some(runner);
@@ -2070,6 +2076,7 @@ impl AppController {
         // ResumeSession 後のプラグインはアイドル待機に入るため、未回答質問カードをそのまま復元すると永続待ちハングになる
         self.ai_chat.ask_field_values.clear();
         self.ai_chat.agent_memory = rec.agent_memory;
+        self.ai_chat.confirmed_brief = rec.confirmed_brief;
         self.ai_chat.session_usage = rec.session_usage;
         self.ai_chat.active_drawer = AiChatDrawer::None;
         self.ai_chat.refresh_all_credential_sources();
@@ -2125,6 +2132,7 @@ impl AppController {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
+            confirmed_brief: self.ai_chat.confirmed_brief.clone(),
         };
         if let Ok(runner) = AgentSessionRunner::start(cfg) {
             self.ai_chat.active_agent = Some(runner);
@@ -2755,12 +2763,12 @@ impl AppController {
             };
         } else if self.ai_chat.approval_mode == AiApprovalMode::Autopilot {
             self.ai_chat.pending_proposal = None;
-            let _ = self.apply_ai_plan_with_summary_and_activity(
-                &plan,
-                true,
-                Some(&summary_markdown),
-                activity,
-            );
+            let mut body = summary_markdown;
+            if let Some(note) = folder_clear_note {
+                body.push_str(note);
+            }
+            let _ =
+                self.apply_ai_plan_with_summary_and_activity(&plan, true, Some(&body), activity);
         } else {
             let mut body = summary_markdown;
             if let Some(note) = folder_clear_note {
@@ -2804,6 +2812,18 @@ impl AppController {
         self.apply_ai_plan_with_summary_and_activity(&proposal.plan, false, None, None)
     }
 
+    /// ホストが正本として管理する確定制作要件（`CreativeBrief`）を更新し、セッションと稼働中エージェントへ同期する。
+    pub fn set_confirmed_creative_brief(
+        &mut self,
+        brief: Option<crate::ai::creative_brief::CreativeBrief>,
+    ) {
+        self.ai_chat.confirmed_brief.clone_from(&brief);
+        if let Some(runner) = self.ai_chat.active_agent.as_ref() {
+            let _ = runner.set_confirmed_brief(brief);
+        }
+        self.ai_chat.persist_session();
+    }
+
     fn apply_ai_plan_with_summary_and_activity(
         &mut self,
         plan: &AiEditPlan,
@@ -2811,6 +2831,46 @@ impl AppController {
         reply_note: Option<&str>,
         activity: Option<AiTurnActivitySummary>,
     ) -> Result<(), String> {
+        // Manual 承認・Autopilot の両経路で適用直前に確定要件を再検証する（提案後の手動編集違反を検出）
+        if let Some(ref brief) = self.ai_chat.confirmed_brief {
+            let mut preview_doc = self.document.clone();
+            let mut disp = crate::timeline::dispatcher::CommandDispatcher::new();
+            if let Err(err) = disp.dispatch(&mut preview_doc, &plan.command) {
+                let msg = format!("提案の事前検証に失敗しました: {err}");
+                self.ai_chat.last_error = Some(msg.clone());
+                self.ai_chat.push_turn_with_activity(
+                    AiRole::Assistant,
+                    msg.clone(),
+                    Some(AiTurnBadge::Error),
+                    activity,
+                );
+                self.ai_chat.status_banner.clone_from(&msg);
+                self.ai_chat.execution_state = AiExecutionState::Failed {
+                    summary: msg.clone(),
+                };
+                return Err(msg);
+            }
+            let report = crate::ai::creative_brief::verify_document_against_brief(
+                &preview_doc,
+                Some(&self.document),
+                brief,
+            );
+            if !report.passed_required {
+                let msg = report.failure_summary();
+                self.ai_chat.last_error = Some(msg.clone());
+                self.ai_chat.push_turn_with_activity(
+                    AiRole::Assistant,
+                    msg.clone(),
+                    Some(AiTurnBadge::Error),
+                    activity,
+                );
+                self.ai_chat.status_banner.clone_from(&msg);
+                self.ai_chat.execution_state = AiExecutionState::Failed {
+                    summary: msg.clone(),
+                };
+                return Err(msg);
+            }
+        }
         if let Err(err) = self.dispatch_command(&plan.command) {
             let msg = format!("提案の適用に失敗しました: {err}");
             self.ai_chat.last_error = Some(msg.clone());
@@ -4832,6 +4892,7 @@ mod tests {
             turns: Vec::new(),
             pending_question: None,
             agent_memory: serde_json::Value::Null,
+            confirmed_brief: None,
             session_usage: crate::ai::session_store::AiSessionUsage::default(),
         };
         store.save_session(&rec)?;
@@ -5436,5 +5497,57 @@ mod tests {
         let _ = controller.handle_agent_error_event("rate_limited", "429", true);
         assert_eq!(controller.ai_chat.attached_folders, vec![f1]);
         assert_eq!(controller.ai_chat.pending_turn_sent_folders.len(), 0);
+    }
+
+    #[test]
+    fn autopilot_emits_folder_clear_note_and_manual_approve_revalidates_brief() {
+        let mut controller = AppController::new();
+        let f1 = std::path::PathBuf::from("C:/photos/wedding");
+        let add_layer_cmd = crate::timeline::command::EditCommand::AddLayer {
+            temp_id: None,
+            id: None,
+            name: "Auto Layer".to_owned(),
+            insert_index: None,
+        };
+        let plan = super::AiEditPlan {
+            raw_json: "{}".to_owned(),
+            command: add_layer_cmd,
+            reply_note: None,
+            summary_lines: Vec::new(),
+            affected_targets: Vec::new(),
+        };
+
+        // Autopilot でもフォルダ解除注記がメッセージに残ること
+        controller.ai_chat.approval_mode = AiApprovalMode::Autopilot;
+        controller.ai_chat.attached_folders = vec![f1.clone()];
+        controller.ai_chat.pending_turn_sent_folders = vec![f1];
+        controller.handle_agent_proposal_event(
+            "自動適用完了".to_owned(),
+            plan.clone(),
+            serde_json::json!({}),
+        );
+        assert_eq!(controller.ai_chat.attached_folders.len(), 0);
+        assert!(
+            controller
+                .ai_chat
+                .turns
+                .last()
+                .is_some_and(|t| t.text.contains("添付を解除しました"))
+        );
+
+        // Manual 承認時に確定要件違反があれば適用を拒否すること
+        controller.ai_chat.approval_mode = AiApprovalMode::Manual;
+        controller.ai_chat.confirmed_brief = Some(crate::ai::creative_brief::CreativeBrief {
+            target_duration_seconds: Some(180.0),
+            duration_priority: crate::ai::creative_brief::ConstraintPriority::Required,
+            ..crate::ai::creative_brief::CreativeBrief::default()
+        });
+        controller.ai_chat.pending_proposal = Some(super::PendingAiProposal {
+            prompt: "レイヤー追加".to_owned(),
+            model: "mock".to_owned(),
+            plan,
+        });
+        let res = controller.approve_pending_ai_proposal();
+        assert!(res.is_err());
     }
 }

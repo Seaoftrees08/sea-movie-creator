@@ -220,11 +220,11 @@ fn q1_host_gate_blocks_violating_proposal_even_when_ai_skips_verify()
     let runner = AgentSessionRunner::start(AgentSessionStartConfig {
         plugin: director,
         session_id: "sess_q1_gate".to_owned(),
-        goal: "準備".to_owned(),
-        resume: true,
+        goal: "少し暗くして".to_owned(),
+        resume: false,
         attached_folders: Vec::new(),
         attached_clips: Vec::new(),
-        base_document: violating_doc.clone(),
+        base_document: violating_doc,
         timeline_summary: "violating".to_owned(),
         agent_memory: json!({}),
         provider,
@@ -236,15 +236,8 @@ fn q1_host_gate_blocks_violating_proposal_even_when_ai_skips_verify()
         tool_registry: None,
         extra_extensions: Vec::new(),
         project_dir: None,
+        confirmed_brief: Some(brief),
     })?;
-    runner.set_confirmed_brief(Some(brief))?;
-    runner.send_follow_up(
-        "少し暗くして".to_owned(),
-        Vec::new(),
-        Vec::new(),
-        violating_doc,
-        "violating".to_owned(),
-    )?;
 
     let err_code = recv_runner_until(&runner, Duration::from_secs(15), |ev| match ev {
         AgentHostEvent::AgentError { code, .. } => Some(code.clone()),
@@ -254,4 +247,35 @@ fn q1_host_gate_blocks_violating_proposal_even_when_ai_skips_verify()
     runner.shutdown();
     assert_eq!(err_code, "user_requirements_violated");
     Ok(())
+}
+
+#[test]
+fn q1_verify_user_requirements_errors_when_brief_unset() {
+    let registry = sea_movie_creator::ai::toolbox::HostToolRegistry::with_builtin_tools();
+    let doc = ProjectDocument::new("q1_unset");
+    let scope = sea_movie_creator::ai::media_inspector::AllowedFolderScope::from_folders(Vec::<
+        std::path::PathBuf,
+    >::new(
+    ));
+    let mut sandbox = sea_movie_creator::ai::toolbox::DraftSandbox::new(doc);
+    let settings = AgentRuntimeSettings::default();
+    let mut last_at = None;
+    let mut progress = |_: &str| {};
+    let mut ctx = sea_movie_creator::ai::toolbox::ToolExecutionContext {
+        folder_scope: &scope,
+        sandbox: &mut sandbox,
+        llm_provider: None,
+        llm_model_name: None,
+        vision_audit_cache: None,
+        confirmed_brief: None,
+        runtime_settings: &settings,
+        last_llm_call_at: &mut last_at,
+        cancelled: None,
+        on_progress: &mut progress,
+        on_usage: None,
+        extra_extensions: Vec::new(),
+        project_dir: None,
+    };
+    let res = registry.execute("verify_user_requirements", &json!({}), &mut ctx);
+    assert!(res.is_err());
 }

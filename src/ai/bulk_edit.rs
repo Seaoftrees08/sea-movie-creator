@@ -488,6 +488,7 @@ fn matches_name_prefixes(
 /// # Errors
 ///
 /// バリデーションエラー（不正な色・数値範囲・正規表現・併用不可オプション）やコマンド適用失敗時にエラーを返す。
+// フィルタ走査・スタイル差分生成・テキスト置換・post_check 計算を1バッチ処理で見通すため許容
 #[allow(clippy::too_many_lines)]
 pub fn execute_batch_update_subtitles(
     args: &Value,
@@ -705,12 +706,24 @@ pub fn execute_batch_update_subtitles(
     }
 
     let command_count = commands.len();
-    if !dry_run && !commands.is_empty() {
-        ctx.sandbox.apply_command(EditCommand::Batch { commands })?;
-    }
-
-    let check_doc = ctx.sandbox.draft_document();
-    let post_check = compute_subtitle_post_check(check_doc, &matched_clip_ids, style.min_font_size);
+    let post_check = if dry_run {
+        if commands.is_empty() {
+            compute_subtitle_post_check(&doc, &matched_clip_ids, style.min_font_size)
+        } else {
+            let mut sim_doc = doc.clone();
+            let mut sim_dispatcher = crate::timeline::dispatcher::CommandDispatcher::new();
+            sim_dispatcher
+                .dispatch(&mut sim_doc, &EditCommand::Batch { commands })
+                .map_err(|e| e.to_string())?;
+            compute_subtitle_post_check(&sim_doc, &matched_clip_ids, style.min_font_size)
+        }
+    } else {
+        if !commands.is_empty() {
+            ctx.sandbox.apply_command(EditCommand::Batch { commands })?;
+        }
+        let check_doc = ctx.sandbox.draft_document();
+        compute_subtitle_post_check(check_doc, &matched_clip_ids, style.min_font_size)
+    };
 
     Ok(json!({
         "dry_run": dry_run,
@@ -801,6 +814,7 @@ fn compute_subtitle_post_check(
 /// # Errors
 ///
 /// 不正な `kind`、非有限値、`rotation_deg` と `rotation_delta_deg` の併用、または適用失敗時にエラーを返す。
+// 異種クリップ混在時の映像・音声共通パラメータを一括で安全適用・隔離記録するため許容
 #[allow(clippy::too_many_lines)]
 pub fn execute_batch_update_clips(
     args: &Value,
@@ -1201,6 +1215,8 @@ mod tests {
             &mut ctx,
         )?;
         assert_eq!(dry["updated_count"], 38);
+        assert_eq!(dry["post_check"]["min_font_size_after"], 54.0);
+        assert_eq!(dry["post_check"]["below_requested_min_font_size_count"], 0);
         assert_eq!(ctx.sandbox.pending_command_count(), 0);
 
         let applied = execute_batch_update_subtitles(&args, &mut ctx)?;

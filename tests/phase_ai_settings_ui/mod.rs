@@ -328,6 +328,7 @@ fn session_restore_preserves_custom_base_url_and_footer_shows_credit_error()
         turns: Vec::new(),
         pending_question: None,
         agent_memory: serde_json::Value::Null,
+        confirmed_brief: None,
         session_usage: AiSessionUsage::default(),
     };
     store.save_session(&rec)?;

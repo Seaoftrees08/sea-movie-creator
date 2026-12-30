@@ -132,7 +132,11 @@ pub fn is_placeholder_subtitle(text: &str) -> bool {
     {
         return true;
     }
-    trimmed.contains("仮字幕") || trimmed.contains("テキストを入力") || trimmed.contains("未設定")
+    trimmed.contains("仮字幕")
+        || trimmed.contains("テキストを入力")
+        || trimmed == "未設定"
+        || trimmed.starts_with("未設定:")
+        || trimmed.starts_with("未設定：")
 }
 
 /// プロジェクト文書と実行カウントから決定論的に実測値を集計する。
@@ -143,7 +147,7 @@ pub fn measure_document_metrics(
     tool_call_count: u32,
     elapsed_ms: u64,
 ) -> BaselineRunMetrics {
-    let mut total_duration_frames = 0_u64;
+    let total_duration_frames = doc.total_duration_frames();
     let mut image_clip_count = 0_usize;
     let mut unique_image_assets: HashSet<AssetId> = HashSet::new();
     let mut subtitle_clip_count = 0_usize;
@@ -153,13 +157,6 @@ pub fn measure_document_metrics(
 
     for layer in &doc.layers {
         for clip in &layer.clips {
-            let end_frame = clip
-                .timeline_start
-                .get()
-                .saturating_add(clip.duration.get());
-            if end_frame > total_duration_frames {
-                total_duration_frames = end_frame;
-            }
             match &clip.kind {
                 ClipKind::Image { asset_id, .. } => {
                     image_clip_count += 1;
@@ -180,7 +177,14 @@ pub fn measure_document_metrics(
                 ClipKind::Audio { .. } => {
                     audio_clip_count += 1;
                 }
-                ClipKind::Video { .. } => {}
+                ClipKind::Video { audio, .. } => {
+                    if let Some(a) = audio
+                        && !a.muted
+                        && !layer.muted
+                    {
+                        audio_clip_count += 1;
+                    }
+                }
             }
         }
     }
@@ -565,7 +569,12 @@ mod tests {
         assert!(is_placeholder_subtitle("TODO: replace"));
         assert!(is_placeholder_subtitle("Slide #3"));
         assert!(is_placeholder_subtitle("仮字幕です"));
+        assert!(is_placeholder_subtitle("未設定"));
+        assert!(is_placeholder_subtitle("未設定: タイトル"));
         assert!(!is_placeholder_subtitle("二人の新しい門出"));
+        assert!(!is_placeholder_subtitle(
+            "会場の照明は未設定のまま雰囲気重視で撮影"
+        ));
     }
 
     #[test]

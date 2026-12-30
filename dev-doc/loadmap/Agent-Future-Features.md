@@ -28,7 +28,7 @@ AI は意図の解釈、物語、文案、演出の選択と批評を担う。Ru
 | 順序 | 状態 | 成果 | 前提 |
 |---|---|---|---|
 | Q0 | **Done** | 既存結果の記録、指示逸脱と仮字幕の回帰ケース | [基準測定](../../src/ai/quality_baseline.rs)・[テスト](../../tests/phase_agent_director/q0_baseline.rs) |
-| Q1 | **Done** | 制作要件の確定、固定尺・禁止素材・無音・手動編集の保護・ホスト強制ゲート | [制作要件](../../src/ai/creative_brief.rs)・[テスト](../../tests/phase_agent_director/q1_requirements.rs) |
+| Q1 | **Done** | 制作要件の確定、固定尺・禁止素材・無音・手動編集の保護・ホスト強制ゲート・セッション永続化（入力専用 UI カード編集は Q3 絵コンテ UI と合わせて拡張） | [制作要件](../../src/ai/creative_brief.rs)・[テスト](../../tests/phase_agent_director/q1_requirements.rs) |
 | Q2 | **Done** | 出典・例外付き制作知識、用途別のオフライン検索・競合除外 | [制作知識](../../src/ai/editing_knowledge.rs)・[テスト](../../tests/phase_agent_director/q2_knowledge.rs) |
 | Q3 | Planned | 章構成、絵コンテ、シーン単位の再生成 | Q1・Q2 |
 | Q4 | Planned | スタイルパック、複数写真、字幕の実測配置 | Q3 |

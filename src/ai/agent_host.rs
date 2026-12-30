@@ -484,6 +484,8 @@ pub struct AgentSessionStartConfig {
     pub extra_extensions: Vec<InstalledExtensionSummary>,
     /// 開いている `.seaproj` の親ディレクトリ（相対パスアセット解決用）。
     pub project_dir: Option<PathBuf>,
+    /// ホストが起動時から正本として保有する確定制作要件（任意・初回ターン競合回避用）。
+    pub confirmed_brief: Option<crate::ai::creative_brief::CreativeBrief>,
 }
 
 enum CoordinatorMsg {
@@ -701,7 +703,7 @@ impl AgentSessionRunner {
             extra_extensions: config.extra_extensions,
             project_dir: config.project_dir,
             vision_audit_cache: crate::ai::vision_audit::VisionAuditCache::new(),
-            confirmed_brief: None,
+            confirmed_brief: config.confirmed_brief,
             last_llm_call_at: None,
             turn_step_count: 0,
             turn_tool_call_count: 0,
@@ -991,10 +993,13 @@ impl CoordinatorState {
     fn check_step_budget(&mut self) -> Result<(), String> {
         self.turn_step_count = self.turn_step_count.saturating_add(1);
         let max_steps = self.runtime_settings.max_steps_per_turn;
-        if max_steps > 0 && self.turn_step_count > max_steps {
-            return Err(format!(
-                "max_steps_per_turn ({max_steps}) exceeded in this turn"
-            ));
+        if max_steps > 0 {
+            let effective_steps = max_steps.clamp(4, 100);
+            if self.turn_step_count > effective_steps {
+                return Err(format!(
+                    "max_steps_per_turn ({effective_steps}) exceeded in this turn"
+                ));
+            }
         }
         Ok(())
     }
@@ -1442,8 +1447,9 @@ fn handle_agent_message(
             recoverable,
             agent_memory_patch,
         } => {
-            if let Some(patch) = agent_memory_patch {
-                merge_json_patch(&mut state.agent_memory, patch);
+            if let Some(patch) = agent_memory_patch
+                && apply_sanitized_memory_patch(&mut state.agent_memory, patch)
+            {
                 let _ = event_tx.send(AgentHostEvent::MemoryUpdated {
                     agent_memory: state.agent_memory.clone(),
                 });
@@ -1984,12 +1990,8 @@ fn handle_agent_proposal(
         }
     }
 
-    if let Some(mut patch) = agent_memory_patch {
-        // AI からのメモリ更新パッチでホスト所有の確定要件を上書きさせない
-        if let Value::Object(ref mut map) = patch {
-            map.remove("confirmed_brief");
-        }
-        merge_json_patch(&mut state.agent_memory, patch);
+    if let Some(patch) = agent_memory_patch {
+        let _ = apply_sanitized_memory_patch(&mut state.agent_memory, patch);
     }
     if let Some(ref bp) = blueprint {
         merge_json_patch(&mut state.agent_memory, json!({ "last_blueprint": bp }));
@@ -2004,6 +2006,18 @@ fn handle_agent_proposal(
         agent_memory: state.agent_memory.clone(),
         blueprint,
     });
+}
+
+/// AI から返却された `agent_memory_patch` をサニタイズして適用する。
+///
+/// 非オブジェクトパッチを拒否し、`confirmed_brief` キーの上書きを阻止する。
+fn apply_sanitized_memory_patch(target: &mut Value, patch: Value) -> bool {
+    let Value::Object(mut map) = patch else {
+        return false;
+    };
+    map.remove("confirmed_brief");
+    merge_json_patch(target, Value::Object(map));
+    true
 }
 
 fn merge_json_patch(target: &mut Value, patch: Value) {
@@ -2409,5 +2423,23 @@ mod tests {
         assert!(scope.validate_path(&registered).is_ok());
         assert!(scope.validate_path(&unregistered).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn apply_sanitized_memory_patch_blocks_confirmed_brief_and_non_objects() {
+        let mut memory = json!({ "goal": "test" });
+        assert!(!apply_sanitized_memory_patch(
+            &mut memory,
+            json!("overwrite")
+        ));
+        assert_eq!(memory, json!({ "goal": "test" }));
+
+        assert!(apply_sanitized_memory_patch(
+            &mut memory,
+            json!({ "confirmed_brief": { "version": 99 }, "note": "kept" })
+        ));
+        assert!(memory.get("confirmed_brief").is_none());
+        assert_eq!(memory["note"], "kept");
+        assert_eq!(memory["goal"], "test");
     }
 }

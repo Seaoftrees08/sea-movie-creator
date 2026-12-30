@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::creative_brief::{AudioPolicy, ConstraintPriority, CreativeBrief};
+use crate::ai::creative_brief::{
+    AudioPolicy, ConstraintPriority, CreativeBrief, CreativeDiscretion,
+};
 use crate::ai::toolbox::ToolExecutionContext;
 
 /// 同梱制作知識カタログのバージョン識別子。
@@ -262,6 +264,29 @@ fn is_recommendation_conflicting(
     brief: &CreativeBrief,
 ) -> Option<&'static str> {
     let domain = rec.conflict_domain?;
+    let trimmed_ratio = brief
+        .aspect_ratio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let whole_timeline_static = brief.discretion == CreativeDiscretion::Faithful
+        || brief.target_duration_seconds.is_some_and(|total| {
+            total > 0.0 && {
+                let static_sec: f64 = brief
+                    .fixed_segments
+                    .iter()
+                    .filter(|s| {
+                        s.forbid_motion
+                            && s.priority == ConstraintPriority::Required
+                            && s.duration_seconds.is_finite()
+                            && s.duration_seconds > 0.0
+                    })
+                    .map(|s| s.duration_seconds)
+                    .sum();
+                static_sec >= total * 0.95
+            }
+        });
+
     match domain {
         KnowledgeConflictDomain::MusicBgm
             if brief.audio_priority == ConstraintPriority::Required
@@ -278,24 +303,20 @@ fn is_recommendation_conflicting(
         {
             Some("確定要件で全音声なしが指定されているため除外")
         }
-        KnowledgeConflictDomain::AspectRatio16x9
-            if brief.aspect_ratio.as_deref() == Some("9:16") =>
-        {
-            Some("確定要件の画面比率 (9:16) と競合するため除外")
+        KnowledgeConflictDomain::AspectRatio16x9 if trimmed_ratio.is_some_and(|r| r != "16:9") => {
+            Some("確定要件の画面比率と 16:9 推奨が競合するため除外")
         }
-        KnowledgeConflictDomain::AspectRatio9x16
-            if brief.aspect_ratio.as_deref() == Some("16:9") =>
-        {
-            Some("確定要件の画面比率 (16:9) と競合するため除外")
+        KnowledgeConflictDomain::AspectRatio9x16 if trimmed_ratio.is_some_and(|r| r != "9:16") => {
+            Some("確定要件の画面比率と 9:16 推奨が競合するため除外")
         }
-        KnowledgeConflictDomain::CameraMotion
-            if !brief.fixed_segments.is_empty()
-                && brief
-                    .fixed_segments
-                    .iter()
-                    .all(|s| s.forbid_motion && s.priority == ConstraintPriority::Required) =>
+        KnowledgeConflictDomain::CameraMotion if whole_timeline_static => {
+            Some("確定要件で作品全体の静止または忠実指定が設定されているため動き推奨を除外")
+        }
+        KnowledgeConflictDomain::LongPerSlideDuration
+            if brief.min_seconds_per_photo.is_some_and(|s| s < 3.0)
+                || brief.target_duration_seconds.is_some_and(|s| s <= 60.0) =>
         {
-            Some("確定要件で静止指定が設定されているため動き推奨を除外")
+            Some("短尺または短い表示秒数指定と長めのスライド推奨が競合するため除外")
         }
         _ => None,
     }
@@ -464,6 +485,58 @@ mod tests {
             res.excluded_notes
                 .iter()
                 .any(|n| n.contains("vertical_safe_zone"))
+        );
+    }
+
+    #[test]
+    fn partial_still_segment_keeps_motion_while_short_duration_and_square_ratio_exclude() {
+        use crate::ai::creative_brief::{
+            ConstraintEvidence, FixedSegmentConstraint, SegmentPosition,
+        };
+        let brief = CreativeBrief {
+            target_duration_seconds: Some(180.0),
+            aspect_ratio: Some(" 1:1 ".to_owned()),
+            fixed_segments: vec![FixedSegmentConstraint {
+                id: "end_still".to_owned(),
+                label: "末尾静止".to_owned(),
+                position: SegmentPosition::End,
+                duration_seconds: 10.0,
+                asset_name_or_id: None,
+                forbid_motion: true,
+                forbid_transition_intrusion: true,
+                priority: ConstraintPriority::Required,
+                evidence: ConstraintEvidence::default(),
+            }],
+            ..CreativeBrief::default()
+        };
+        let res = search_editing_knowledge(&KnowledgeQuery::default(), Some(&brief));
+        assert!(
+            res.excluded_notes
+                .iter()
+                .any(|n| n.contains("hall_aspect_ratio"))
+        );
+        assert!(
+            res.excluded_notes
+                .iter()
+                .any(|n| n.contains("vertical_safe_zone"))
+        );
+        assert!(
+            !res.excluded_notes
+                .iter()
+                .any(|n| n.contains("dynamic_pacing"))
+        );
+
+        let short_brief = CreativeBrief {
+            target_duration_seconds: Some(45.0),
+            min_seconds_per_photo: Some(2.0),
+            ..CreativeBrief::default()
+        };
+        let short_res = search_editing_knowledge(&KnowledgeQuery::default(), Some(&short_brief));
+        assert!(
+            short_res
+                .excluded_notes
+                .iter()
+                .any(|n| n.contains("photo_duration_seconds"))
         );
     }
 }

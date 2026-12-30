@@ -151,6 +151,7 @@ fn p018_director_skips_rescan_for_ingested_folder_and_runs_bulk_subtitle_edit()
         tool_registry: Some(registry),
         extra_extensions: Vec::new(),
         project_dir: None,
+        confirmed_brief: None,
     })?;
 
     // 既読フォルダ付き FollowUp でも再走査がスキップされ、1 発のバルク編集で 9 件更新されること
@@ -196,5 +197,127 @@ fn p018_director_skips_rescan_for_ingested_folder_and_runs_bulk_subtitle_edit()
     // 単一 Undo で全 9 件が元に戻ること
     assert!(disp.undo(&mut live)?.is_some());
     assert_eq!(live, base_doc);
+    Ok(())
+}
+
+// inspect_images_vision だけ失敗させるダミーツール
+struct FailingVisionTool;
+impl AgentTool for FailingVisionTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "inspect_images_vision".to_owned(),
+            category: "vision".to_owned(),
+            description: "failing stub".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+    fn execute(&self, _args: &Value, _ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        Err("429 rate limited".to_owned())
+    }
+}
+
+struct ReturningOneImageInspectTool {
+    calls: Arc<AtomicUsize>,
+    image_path: String,
+}
+impl AgentTool for ReturningOneImageInspectTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "inspect_media_folder".to_owned(),
+            category: "inspection".to_owned(),
+            description: "returns one image".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+    fn execute(&self, _args: &Value, _ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        Ok(json!({
+            "images": [{
+                "path": self.image_path,
+                "relative_path": "photo.png",
+                "file_name": "photo.png",
+                "width": 320,
+                "height": 180
+            }],
+            "audios": [],
+            "notes": []
+        }))
+    }
+}
+
+#[test]
+fn p018_m1_vision_failure_does_not_mark_folder_as_ingested()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("p018_m1_retry")?;
+    write_test_png(&dir.0.join("photo.png"), 320, 180)?;
+
+    let director = AgentPluginRegistry::discover_default()
+        .find_by_id("sea.agent.director")
+        .cloned()
+        .ok_or("sea.agent.director plugin not found")?;
+
+    let inspect_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = HostToolRegistry::with_builtin_tools();
+    registry.register(Box::new(CountingInspectTool {
+        calls: Arc::clone(&inspect_calls),
+    }));
+
+    registry.register(Box::new(ReturningOneImageInspectTool {
+        calls: Arc::clone(&inspect_calls),
+        image_path: dir.0.join("photo.png").display().to_string(),
+    }));
+    registry.register(Box::new(FailingVisionTool));
+
+    let runner = AgentSessionRunner::start(AgentSessionStartConfig {
+        plugin: director,
+        session_id: "sess_p018_m1".to_owned(),
+        goal: "準備".to_owned(),
+        resume: true,
+        attached_folders: vec![dir.0.clone()],
+        attached_clips: Vec::new(),
+        base_document: ProjectDocument::new("m1_doc"),
+        timeline_summary: "empty".to_owned(),
+        agent_memory: json!({}),
+        provider: Arc::new(MockAiProvider::with_agent_turns([])),
+        provider_kind: AiProviderKind::Mock,
+        model_name: "mock-v1".to_owned(),
+        thinking_level: AiThinkingLevel::Auto,
+        approval_mode: AiApprovalMode::Autopilot,
+        runtime_settings: AgentRuntimeSettings::default(),
+        tool_registry: Some(registry),
+        extra_extensions: Vec::new(),
+        project_dir: None,
+        confirmed_brief: None,
+    })?;
+
+    runner.send_follow_up(
+        "フォルダを読み込んで".to_owned(),
+        vec![dir.0.clone()],
+        Vec::new(),
+        ProjectDocument::new("m1_doc"),
+        "empty".to_owned(),
+    )?;
+    recv_runner_until(&runner, Duration::from_secs(15), |ev| {
+        matches!(ev, AgentHostEvent::AgentError { .. }).then_some(())
+    })?;
+
+    // 再試行 FollowUp で ingested_folders 未記録のため再走査が走ること (2 回目)
+    runner.send_follow_up(
+        "リトライして".to_owned(),
+        vec![dir.0.clone()],
+        Vec::new(),
+        ProjectDocument::new("m1_doc"),
+        "empty".to_owned(),
+    )?;
+    recv_runner_until(&runner, Duration::from_secs(15), |ev| {
+        matches!(ev, AgentHostEvent::AgentError { .. }).then_some(())
+    })?;
+    runner.shutdown();
+
+    assert_eq!(inspect_calls.load(Ordering::Acquire), 2);
     Ok(())
 }

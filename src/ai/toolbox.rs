@@ -1190,9 +1190,59 @@ impl AgentTool for BatchUpdateSubtitlesTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "object" },
-                    "style": { "type": "object" },
-                    "text_transforms": { "type": "array", "items": { "type": "object" } },
+                    "filter": {
+                        "type": "object",
+                        "description": "対象字幕の絞り込み条件（すべて任意、未指定時は全字幕対象）",
+                        "properties": {
+                            "layer_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_names": { "type": "array", "items": { "type": "string" } },
+                            "clip_ids": { "type": "array", "items": { "type": "string" } },
+                            "include_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "exclude_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "text_contains": { "type": "string" },
+                            "text_regex": { "type": "string" },
+                            "time_range_frames": {
+                                "type": "object",
+                                "properties": {
+                                    "start": { "type": "integer", "minimum": 0 },
+                                    "end": { "type": "integer", "minimum": 1 }
+                                },
+                                "required": ["start", "end"]
+                            }
+                        }
+                    },
+                    "style": {
+                        "type": "object",
+                        "description": "指定フィールドのみ一括更新（font_size と min/max_font_size は併用不可）",
+                        "properties": {
+                            "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "min_font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "max_font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "font_family": { "type": "string" },
+                            "text_color": { "description": "#RRGGBB/#RRGGBBAA、色名、[r,g,b(,a)]、または {r,g,b(,a)}" },
+                            "outline_color": { "description": "#RRGGBB/#RRGGBBAA、色名、[r,g,b(,a)]、または {r,g,b(,a)}" },
+                            "outline_width": { "type": "number", "minimum": 0, "maximum": 32 },
+                            "alignment": { "type": "string", "enum": ["left", "center", "right"] },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+                        }
+                    },
+                    "text_transforms": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "description": "字幕テキストへ記載順に適用する置換ルール配列",
+                        "items": {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": {
+                                "type": { "type": "string", "enum": ["literal_replace", "regex_replace", "trim"] },
+                                "find": { "type": "string", "description": "literal_replace 用の検索文字列（非空）" },
+                                "pattern": { "type": "string", "description": "regex_replace 用の正規表現パターン" },
+                                "replace": { "type": "string", "description": "置換後文字列" }
+                            }
+                        }
+                    },
                     "allow_empty_text": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false }
                 }
@@ -1218,8 +1268,47 @@ impl AgentTool for BatchUpdateClipsTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "object" },
-                    "patch": { "type": "object" },
+                    "filter": {
+                        "type": "object",
+                        "description": "対象クリップの絞り込み条件（すべて任意）",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["all", "image", "video", "audio", "subtitle"], "default": "all" },
+                            "clip_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_ids": { "type": "array", "items": { "type": "string" } },
+                            "name_contains": { "type": "string" },
+                            "include_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "exclude_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "time_range_frames": {
+                                "type": "object",
+                                "properties": {
+                                    "start": { "type": "integer", "minimum": 0 },
+                                    "end": { "type": "integer", "minimum": 1 }
+                                },
+                                "required": ["start", "end"]
+                            }
+                        }
+                    },
+                    "patch": {
+                        "type": "object",
+                        "description": "一括変更する共通パラメータ（rotation_deg と rotation_delta_deg は併用不可）",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "scale_x": { "type": "number" },
+                            "scale_y": { "type": "number" },
+                            "rotation_deg": { "type": "number" },
+                            "rotation_delta_deg": { "type": "number" },
+                            "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "brightness": { "type": "number" },
+                            "contrast": { "type": "number" },
+                            "saturation": { "type": "number" },
+                            "hue_deg": { "type": "number" },
+                            "gamma": { "type": "number" },
+                            "gain_db": { "type": "number" },
+                            "pan": { "type": "number" },
+                            "audio_muted": { "type": "boolean" }
+                        }
+                    },
                     "dry_run": { "type": "boolean", "default": false }
                 }
             }),
@@ -1339,6 +1428,13 @@ struct ValidateCreativeBriefTool;
 
 impl AgentTool for ValidateCreativeBriefTool {
     fn descriptor(&self) -> AgentToolDescriptor {
+        static BRIEF_SCHEMA: OnceLock<Value> = OnceLock::new();
+        let brief_schema = BRIEF_SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(CreativeBrief))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
         AgentToolDescriptor {
             name: "validate_creative_brief".to_owned(),
             category: "requirements".to_owned(),
@@ -1348,7 +1444,7 @@ impl AgentTool for ValidateCreativeBriefTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "brief": { "type": "object" },
+                    "brief": brief_schema,
                     "available_asset_keys": { "type": "array", "items": { "type": "string" } }
                 }
             }),
@@ -1624,6 +1720,38 @@ mod tests {
                 .and_then(|v| v["path"].as_str()),
             Some("D:/wedding/01.jpg")
         );
+    }
+
+    #[test]
+    fn new_tool_input_schemas_expose_nested_properties_and_enums() -> Result<(), String> {
+        let registry = HostToolRegistry::with_builtin_tools();
+
+        let sub_schema = registry
+            .find_descriptor("batch_update_subtitles")
+            .ok_or("missing batch_update_subtitles")?
+            .input_schema;
+        let sub_props = &sub_schema["properties"];
+        assert!(sub_props["filter"]["properties"]["exclude_name_prefixes"].is_object());
+        assert!(sub_props["style"]["properties"]["alignment"]["enum"].is_array());
+        assert!(sub_props["text_transforms"]["items"]["properties"]["type"]["enum"].is_array());
+
+        let clip_schema = registry
+            .find_descriptor("batch_update_clips")
+            .ok_or("missing batch_update_clips")?
+            .input_schema;
+        let clip_props = &clip_schema["properties"];
+        assert!(clip_props["filter"]["properties"]["kind"]["enum"].is_array());
+        assert!(clip_props["patch"]["properties"]["rotation_delta_deg"].is_object());
+
+        let brief_schema = registry
+            .find_descriptor("validate_creative_brief")
+            .ok_or("missing validate_creative_brief")?
+            .input_schema;
+        let brief_props = &brief_schema["properties"]["brief"]["properties"];
+        assert!(brief_props["target_duration_seconds"].is_object());
+        assert!(brief_props["audio_policy"].is_object());
+        assert!(brief_props["fixed_segments"].is_object());
+        Ok(())
     }
 
     struct FailingVisionTestProvider(String);

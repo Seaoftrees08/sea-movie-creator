@@ -360,6 +360,15 @@ fn run_folder_story_workflow(
     // ステップ 3: ユーザー希望を統合したヒントを使って Vision 解析バッチを実行
     let vision_hint = build_vision_theme_hint(goal, session.memory.user_preferences.as_ref());
     let vision_warning = run_vision_analysis_batches(session, transport, &vision_hint, true)?;
+    if vision_warning.is_none()
+        || session
+            .memory
+            .analyzed_images
+            .iter()
+            .all(|img| img.vision_analyzed)
+    {
+        mark_folders_ingested(session, attached_folders);
+    }
 
     // ステップ 4: MovieBlueprint 生成＋最大 3 回自律修正＋Proposal 送出
     transport.status("4/4 タイムライン構成案を設計・検証中...", Some(4), Some(4));
@@ -398,8 +407,26 @@ fn ingest_folders_and_vision(
         return Ok(());
     }
     let vision_hint = build_vision_theme_hint(goal_hint, session.memory.user_preferences.as_ref());
-    let _ = run_vision_analysis_batches(session, transport, &vision_hint, false)?;
+    let vision_warning = run_vision_analysis_batches(session, transport, &vision_hint, false)?;
+    if vision_warning.is_none()
+        || session
+            .memory
+            .analyzed_images
+            .iter()
+            .all(|img| img.vision_analyzed)
+    {
+        mark_folders_ingested(session, attached_folders);
+    }
     Ok(())
+}
+
+fn mark_folders_ingested(session: &mut DirectorSession, folders: &[String]) {
+    for folder in folders {
+        let key = normalize_folder_key(folder);
+        if !session.memory.ingested_folders.contains(&key) {
+            session.memory.ingested_folders.push(key);
+        }
+    }
 }
 
 fn scan_attached_folders(
@@ -420,10 +447,6 @@ fn scan_attached_folders(
             json!({ "path": folder, "recursive": true }),
         )?;
         record_inspected_folder(session, folder, &inspected, &mut newly_discovered);
-        let key = normalize_folder_key(folder);
-        if !session.memory.ingested_folders.contains(&key) {
-            session.memory.ingested_folders.push(key);
-        }
     }
 
     if newly_discovered.is_empty() && session.memory.analyzed_images.is_empty() {
@@ -1467,6 +1490,7 @@ fn run_dynamic_tool_loop(
         max_steps,
         last_error_sig: None,
         consecutive_error_count: 0,
+        consecutive_error_abort: false,
     };
     let mut final_text = String::new();
     let mut completed_by_model = false;
@@ -1519,6 +1543,12 @@ fn run_dynamic_tool_loop(
         });
 
         dispatch_dynamic_tool_calls(session, transport, step, tool_calls, &mut state)?;
+        if state.consecutive_error_abort {
+            "同じツールエラーが 3 回連続したため、無限リトライを防ぐ目的で処理を停止しました。条件を見直すか、具体的な指示を追加してお試しください。"
+                .clone_into(&mut final_text);
+            completed_by_model = true;
+            break;
+        }
     }
 
     if !completed_by_model {
@@ -1640,6 +1670,8 @@ fn try_queue_self_repair(
     Ok(true)
 }
 
+// 動的ツールループの独立した停止・ガード状態フラグをフラットに保持するため許容
+#[allow(clippy::struct_excessive_bools)]
 struct DynamicToolLoopState {
     tools_snapshot: Vec<sea_agent_protocol::AgentToolSpec>,
     updated_blueprint: Option<Value>,
@@ -1650,6 +1682,7 @@ struct DynamicToolLoopState {
     max_steps: u32,
     last_error_sig: Option<(String, String)>,
     consecutive_error_count: u32,
+    consecutive_error_abort: bool,
 }
 
 fn push_skipped_tool_result(messages: &mut Vec<AgentLlmMessage>, tool_call_id: String) {
@@ -1911,9 +1944,10 @@ fn execute_single_dynamic_tool_call(
                 state.consecutive_error_count = 1;
             }
             if state.consecutive_error_count >= MAX_CONSECUTIVE_SAME_ERRORS {
+                state.consecutive_error_abort = true;
                 json!({
                     "error": err,
-                    "guard_warning": "同じツール・同じエラーが 3 回連続しました。同じ呼び出しを繰り返さず、別のツールを使うか ask_user でユーザーへ確認してください。"
+                    "guard_warning": "同じツール・同じエラーが 3 回連続したためループを安全停止します。"
                 })
                 .to_string()
             } else {

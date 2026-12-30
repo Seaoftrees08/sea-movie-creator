@@ -394,8 +394,8 @@ pub fn execute_audit_timeline_slides(
     let mut uncached_prepared: Vec<PreparedSlide<'_>> = Vec::new();
     let mut cache_hit_count = 0_usize;
 
-    for slide in prepared {
-        let key = build_audit_cache_key(provider, model_name_owned.as_deref(), &slide, &pass_cfg);
+    for slide in &prepared {
+        let key = build_audit_cache_key(provider, model_name_owned.as_deref(), slide, &pass_cfg);
         if use_cache
             && let Some(cached_item) = ctx
                 .vision_audit_cache
@@ -412,7 +412,11 @@ pub fn execute_audit_timeline_slides(
             continue;
         }
         cache_keys.insert(slide.pair.slide_index, key);
-        uncached_prepared.push(slide);
+        uncached_prepared.push(PreparedSlide {
+            pair: slide.pair,
+            asset_path: slide.asset_path.clone(),
+            pre_rotation_deg: slide.pre_rotation_deg,
+        });
     }
 
     let mut second_pass_count = 0_usize;
@@ -434,10 +438,14 @@ pub fn execute_audit_timeline_slides(
         }
     }
 
-    let (mut report_slides, _) = prepare_accessible_slides(&filtered, ctx.folder_scope);
-    if only_changed {
-        report_slides.retain(|s| !acc.cached_slide_indices.contains(&s.pair.slide_index));
-    }
+    let report_slides: Vec<PreparedSlide<'_>> = if only_changed {
+        prepared
+            .into_iter()
+            .filter(|s| !acc.cached_slide_indices.contains(&s.pair.slide_index))
+            .collect()
+    } else {
+        prepared
+    };
 
     let audits = build_final_audit_records(&doc, &report_slides, &pass_cfg, &mut acc);
 
