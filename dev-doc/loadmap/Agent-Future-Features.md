@@ -1,16 +1,46 @@
-# 自律エージェントプラグイン 将来拡張メモ（Agent Future Features）
+# AI 動画制作ロードマップ（Agent Future Features）
 
-- **ステータス**: Memo / Future Backlog
+- **ステータス**: Draft
 - **作成日**: 2026-11-18
-- **関連設計書**: [`../012-agentic-plugin-architecture.md`](../012-agentic-plugin-architecture.md)
+- **更新日**: 2026-12-30
+- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../019-ai-movie-quality.md)
 
-このメモは、[`012-agentic-plugin-architecture.md`](../012-agentic-plugin-architecture.md) の MVP スコープ（既存 `VisualProperties` / `SubtitleProperties` / `AudioProperties` で組める範囲）を実装したあと、段階的に追加したい演出・機能モジュール・エージェントプラグインのアイデアを蓄積する場所です。
+## 実装状況
 
-※ ここに記録された機能モジュールやシェーダ・ツールは、[`012-agentic-plugin-architecture.md`](../012-agentic-plugin-architecture.md) で導入する **4 層契約（`HostCapabilitySnapshot` / `HostToolRegistry` / `EditCommand` スキーマ / `ai_hints`）** に沿って本体へ追加することで、既存のエージェントプラグインからも自動的に認識・利用できるようになります。
+基準は main の `b9e29bb`。**Done** は完了設計と実装を照合した範囲。テストは所在を確認したもので、今回の実機評価や再実行を意味しない。Draft は設計段階、Planned は今後の開発枠。
 
----
+| 設計 | 状態 | 利用できる機能 | 実装・テストの確認先 |
+|---|---|---|---|
+| [012](../completed/012-agentic-plugin-architecture.md) | **Done** | Director の希望確認・写真解析、MovieBlueprint から尺配分、クロスフェード、縦写真の暗転背景、字幕、BGM、下書き検証・適用 | [構成変換](../../src/ai/blueprint.rs)・[3 分動画と再開テスト](../../tests/phase_agent_director/mod.rs) |
+| [013](../completed/013-ai-ui-settings-and-usage.md) | **Done** | AI 設定・モデル選択・利用量表示 | [設定 UI](../../src/ui/ai_settings_modal/mod.rs)・[テスト](../../tests/phase_ai_settings_ui/mod.rs) |
+| [014](../completed/014-ai-chat-reliability-status-and-copy.md) | **Done** | 追加指示時の会話継続、状態表示、コピー | [チャット](../../src/ui/ai_chat_panel.rs)・[継続テスト](../../tests/ai_chat_continuity/mod.rs) |
+| [015](../completed/015-ai-activity-ui-and-early-ask.md) | **Done** | 処理状況と質問カードの表示 | [ホスト](../../src/ai/agent_host.rs)・[対話テスト](../../src/ui/ai_chat_panel.rs) |
+| [016](../completed/016-ai-vision-audit-exif-and-token-compression.md) | **Done** | EXIF 補正、画像入力、元写真と字幕の対応・向きの監査 | [監査とテスト](../../src/ai/vision_audit.rs) |
+| [017](../completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md) | **Done** | 再生位置追随、プレビュー境界、設定 JSON 表示 | [追随テスト](../../src/ui/app_controller.rs)・[設定表示](../../src/ui/ai_settings_modal/json_view.rs) |
+| 018 | Draft | 軽量検索、一括変更、監査の選別・キャッシュ、既読フォルダ保護が残る | [登録ツール](../../src/ai/toolbox.rs)・[追加指示経路](../../plugins_src/sea-agent-director/src/director.rs) |
 
-## 1. 映像演出・WGSL シェーダ拡張候補（`EditCommand` / `VisualProperties` 拡張）
+016 の画像一覧は素材の監査用。字幕を合成した下書き映像の検査は Q5 で追加する。012 の既存 3 スタイルと 5 モーションは Q4 の互換対象。
+
+## 次の開発順
+
+AI は意図の解釈、物語、文案、演出の選択と批評を担う。Rust 本体が計算・変更・検査をツールとして提供し、必須検査は AI が呼び忘れても適用前に必ず実行する。詳細と受け入れ条件は [019](../019-ai-movie-quality.md) を正本とする。
+
+| 順序 | 状態 | 成果 | 前提 |
+|---|---|---|---|
+| Q0 | Planned | 既存結果の記録、指示逸脱と仮字幕の回帰ケース | 012・016。018 と独立して開始可能 |
+| Q1 | Planned | 制作要件の確定、固定尺・禁止素材・無音・手動編集の保護 | Q0。追加編集の一括処理は 018 を利用 |
+| Q2 | Planned | 出典・例外付き制作知識、用途別の検索 | Q1 |
+| Q3 | Planned | 章構成、絵コンテ、シーン単位の再生成 | Q1・Q2 |
+| Q4 | Planned | スタイルパック、複数写真、字幕の実測配置 | Q3 |
+| Q5 | Planned | 合成後の検査・批評・部分修正と再検査 | Q4・018 |
+| Q6 | Planned | 重複候補、主被写体・余白・画質に基づく構図調整 | Q4・Q5 |
+| Q7 | Planned | ビート同期、音量調整、会話時のダッキング | Q3・Q5。合成音声との接続のみ P1 依存 |
+| Q8 | Planned | 参考動画の特徴抽出、好みの保存と取り消し | Q2・Q4・Q5 |
+| Q9 | Planned | 動画素材の区間選択、台本に沿った補足映像 | Q3・Q5・Q6。自動文字起こし利用時のみ P4-A 依存 |
+
+最初の到達点は Q5。写真・字幕・BGM の同じ課題で、指示違反数と人手の修正時間を従来版と比較する。下記の候補は既存の着想を保持したもの。Q4 に全シェーダの実装を要求しない。演出は 012 の能力公開・ツール登録・編集スキーマ・AI 向け説明を揃えて段階的に公開する。
+
+## 1. Q4 関連の映像演出・WGSL シェーダ拡張候補（`EditCommand` / `VisualProperties` 拡張）
 
 1. **高品質ガウスぼかし（Gaussian Blur）エフェクト**
    - 用途：スマホ縦長写真（9:16）を 16:9 キャンバスへ配置する際、MVP では「背面へ暗転・拡大コピー」で額縁表現を行うが、専用ぼかしパラメータを追加することで結婚式・Vlog で定番の「ふんわりぼかし背景」を美しく再現できる。
@@ -23,7 +53,7 @@
 
 ---
 
-## 2. 音楽・テンポ解析・音声連動機能候補
+## 2. Q7 関連の音楽・テンポ解析・音声連動機能候補
 
 1. **BGM ビート・サビ（盛り上がり区間）検出ツール（`analyze_audio_beats`）**
    - 用途：音声波形エネルギーやテンポ（BPM）を純粋 Rust で解析し、曲の盛り上がりに合わせて章の切り替えや写真トランジションのタイミングを自動スナップさせる。
@@ -34,9 +64,9 @@
 
 ---
 
-## 3. エージェント拡張・UX 向上候補
+## 3. Q3〜Q6 関連のエージェント拡張・UX 向上候補
 
-1. **プレビュー視覚検査ツール（`render_preview_frame_vision`）**
+1. **プレビュー視覚検査ツール（`render_draft_contact_sheet`）**
    - 用途：生成したタイムラインの代表フレームを `WgpuCompositor` / ソフト合成器でレンダリングし、Vision モデルに「文字が顔に被っていないか」「余白が不自然でないか」を自己レビューさせる視覚フィードバックループ。
 2. **顔位置・主要被写体検出に基づく自動トリミング/ズーム中心（`anchor_x`, `anchor_y`）調整**
    - 用途：Ken Burns ズーム時に人物の顔が画面外へ切れないよう、注目座標に合わせて移動・拡大の中心を自動補正する。
