@@ -2,7 +2,7 @@
 
 #![doc = "H.264/AAC MP4 export plugin implementing sea-export-protocol v1 without bundling GPL/patented encoders."]
 
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use sea_export_protocol::backends::mf_sink::{MfSinkConfig, MfSinkWriter, MfVideoCodec};
@@ -202,7 +202,7 @@ fn send_error<W: Write>(writer: &mut W, code: &str, message: &str) {
 fn run_plugin_loop() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
 
     let init_msg: HostToPluginMessage =

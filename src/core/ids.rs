@@ -59,11 +59,19 @@ macro_rules! define_string_id {
             }
         }
 
+        impl std::str::FromStr for $name {
+            type Err = IdError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::new(value)
+            }
+        }
+
         impl TryFrom<&str> for $name {
             type Error = IdError;
 
             fn try_from(value: &str) -> Result<Self, Self::Error> {
-                Self::new(value)
+                value.parse()
             }
         }
 
