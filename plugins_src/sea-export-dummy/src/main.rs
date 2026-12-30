@@ -1,7 +1,7 @@
 //! 書き出しプラグインホストの IPC／共有メモリ／中断・異常終了テスト用ダミープラグイン。
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
 fn run_plugin_loop() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
 
     let first_msg: HostToPluginMessage =

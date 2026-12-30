@@ -5,7 +5,7 @@
 mod color_yuv;
 mod mkv_muxer;
 
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
 use rav1e::color::{
@@ -382,7 +382,7 @@ fn send_error_and_exit<W: Write>(writer: &mut W, code: &str, message: &str) {
 fn run_plugin_loop() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
 
     let init_msg: HostToPluginMessage =
