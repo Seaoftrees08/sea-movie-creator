@@ -484,6 +484,8 @@ pub struct AgentSessionStartConfig {
     pub extra_extensions: Vec<InstalledExtensionSummary>,
     /// 開いている `.seaproj` の親ディレクトリ（相対パスアセット解決用）。
     pub project_dir: Option<PathBuf>,
+    /// ホストが起動時から正本として保有する確定制作要件（任意・初回ターン競合回避用）。
+    pub confirmed_brief: Option<crate::ai::creative_brief::CreativeBrief>,
 }
 
 enum CoordinatorMsg {
@@ -513,6 +515,7 @@ enum CoordinatorMsg {
         approval_mode: AiApprovalMode,
         settings: AgentRuntimeSettings,
     },
+    SetConfirmedBrief(Option<crate::ai::creative_brief::CreativeBrief>),
     Shutdown,
 }
 
@@ -594,6 +597,7 @@ fn build_initial_host_message(
     agent_memory: &Value,
     tool_registry: &HostToolRegistry,
     extra_extensions: &[InstalledExtensionSummary],
+    max_steps_per_turn: u32,
 ) -> HostToAgentMessage {
     let wire_tools = wire_specs_from_registry(tool_registry);
     let mut caps = collect_host_capabilities(false);
@@ -609,6 +613,7 @@ fn build_initial_host_message(
             tools: wire_tools,
             timeline_summary: timeline_summary.to_owned(),
             agent_memory: agent_memory.clone(),
+            max_steps_per_turn: Some(max_steps_per_turn),
         }
     } else {
         HostToAgentMessage::StartTask {
@@ -624,6 +629,7 @@ fn build_initial_host_message(
             tools: wire_tools,
             timeline_summary: timeline_summary.to_owned(),
             agent_memory: agent_memory.clone(),
+            max_steps_per_turn: Some(max_steps_per_turn),
         }
     }
 }
@@ -662,6 +668,7 @@ impl AgentSessionRunner {
             &config.agent_memory,
             &tool_registry,
             &config.extra_extensions,
+            config.runtime_settings.max_steps_per_turn,
         );
 
         let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorMsg>();
@@ -695,8 +702,11 @@ impl AgentSessionRunner {
             runtime_settings: config.runtime_settings,
             extra_extensions: config.extra_extensions,
             project_dir: config.project_dir,
+            vision_audit_cache: crate::ai::vision_audit::VisionAuditCache::new(),
+            confirmed_brief: config.confirmed_brief,
             last_llm_call_at: None,
             turn_step_count: 0,
+            turn_tool_call_count: 0,
             pending_approvals: HashMap::new(),
             active_ask_targets: HashMap::new(),
             cancelled: Arc::clone(&cancelled),
@@ -794,6 +804,20 @@ impl AgentSessionRunner {
                 base_document,
                 timeline_summary,
             })
+            .map_err(|_| AgentPluginHostError::Transport("agent coordinator stopped".to_owned()))
+    }
+
+    /// ホストが正本として保有する確定制作要件（`CreativeBrief`）を設定・解除する。
+    ///
+    /// # Errors
+    ///
+    /// セッション終了時に [`AgentPluginHostError::Transport`] を返す。
+    pub fn set_confirmed_brief(
+        &self,
+        brief: Option<crate::ai::creative_brief::CreativeBrief>,
+    ) -> Result<(), AgentPluginHostError> {
+        self.cmd_tx
+            .send(CoordinatorMsg::SetConfirmedBrief(brief))
             .map_err(|_| AgentPluginHostError::Transport("agent coordinator stopped".to_owned()))
     }
 
@@ -903,8 +927,11 @@ struct CoordinatorState {
     runtime_settings: AgentRuntimeSettings,
     extra_extensions: Vec<InstalledExtensionSummary>,
     project_dir: Option<PathBuf>,
+    vision_audit_cache: crate::ai::vision_audit::VisionAuditCache,
+    confirmed_brief: Option<crate::ai::creative_brief::CreativeBrief>,
     last_llm_call_at: Option<Instant>,
     turn_step_count: u32,
+    turn_tool_call_count: u32,
     pending_approvals: HashMap<String, PendingApprovalCall>,
     active_ask_targets: HashMap<String, String>,
     cancelled: Arc<AtomicBool>,
@@ -966,9 +993,29 @@ impl CoordinatorState {
     fn check_step_budget(&mut self) -> Result<(), String> {
         self.turn_step_count = self.turn_step_count.saturating_add(1);
         let max_steps = self.runtime_settings.max_steps_per_turn;
-        if max_steps > 0 && self.turn_step_count > max_steps {
+        if max_steps > 0 {
+            let effective_steps = max_steps.clamp(4, 100);
+            if self.turn_step_count > effective_steps {
+                return Err(format!(
+                    "max_steps_per_turn ({effective_steps}) exceeded in this turn"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tool_call_budget(&mut self) -> Result<(), String> {
+        self.turn_tool_call_count = self.turn_tool_call_count.saturating_add(1);
+        let max_steps = self.runtime_settings.max_steps_per_turn;
+        let effective_steps = if max_steps == 0 {
+            40
+        } else {
+            max_steps.clamp(4, 100)
+        };
+        let tool_limit = effective_steps.saturating_mul(4).max(160);
+        if self.turn_tool_call_count > tool_limit {
             return Err(format!(
-                "max_steps_per_turn ({max_steps}) exceeded in this turn"
+                "tool call budget ({tool_limit}) exceeded in this turn"
             ));
         }
         Ok(())
@@ -1016,6 +1063,9 @@ impl CoordinatorState {
                 folder_scope: &self.folder_scope,
                 sandbox: &mut self.sandbox,
                 llm_provider: Some(self.provider.as_ref()),
+                llm_model_name: Some(self.model_name.as_str()),
+                vision_audit_cache: Some(&mut self.vision_audit_cache),
+                confirmed_brief: self.confirmed_brief.as_ref(),
                 runtime_settings: &self.runtime_settings,
                 last_llm_call_at: &mut self.last_llm_call_at,
                 cancelled: Some(&self.cancelled),
@@ -1171,6 +1221,9 @@ fn run_coordinator_loop(
                 state.approval_mode = approval_mode;
                 state.runtime_settings = settings;
             }
+            CoordinatorMsg::SetConfirmedBrief(brief) => {
+                state.confirmed_brief = brief;
+            }
             CoordinatorMsg::ChildMessage(agent_msg) => {
                 handle_agent_message(&mut state, agent_msg, event_tx);
             }
@@ -1249,6 +1302,7 @@ fn handle_follow_up_msg(
         return;
     }
     state.turn_step_count = 0;
+    state.turn_tool_call_count = 0;
     state.sandbox = DraftSandbox::new(payload.base_document);
     if !payload.attached_folders.is_empty() {
         let mut combined = state.attached_folders_raw.clone();
@@ -1271,6 +1325,7 @@ fn handle_follow_up_msg(
         attached_folders: folder_strings,
         attached_clips: payload.attached_clips,
         timeline_summary: payload.timeline_summary,
+        max_steps_per_turn: Some(state.runtime_settings.max_steps_per_turn),
     });
 }
 
@@ -1392,8 +1447,9 @@ fn handle_agent_message(
             recoverable,
             agent_memory_patch,
         } => {
-            if let Some(patch) = agent_memory_patch {
-                merge_json_patch(&mut state.agent_memory, patch);
+            if let Some(patch) = agent_memory_patch
+                && apply_sanitized_memory_patch(&mut state.agent_memory, patch)
+            {
                 let _ = event_tx.send(AgentHostEvent::MemoryUpdated {
                     agent_memory: state.agent_memory.clone(),
                 });
@@ -1414,7 +1470,7 @@ fn handle_call_tool(
     arguments: Value,
     event_tx: &mpsc::Sender<AgentHostEvent>,
 ) {
-    if let Err(err) = state.check_step_budget() {
+    if let Err(err) = state.check_tool_call_budget() {
         let _ = state.send_to_child(&HostToAgentMessage::ToolResult {
             request_id,
             ok: false,
@@ -1522,6 +1578,12 @@ fn handle_llm_chat(
 pub fn describe_tool_activity(tool_name: &str, arguments: &Value) -> (String, String) {
     match tool_name {
         "get_timeline_summary" => ("Analyzed".to_owned(), "タイムライン構成".to_owned()),
+        "query_timeline_clips" => ("Searched".to_owned(), "クリップ・字幕集計".to_owned()),
+        "batch_update_subtitles" => ("Updated".to_owned(), "字幕一括編集".to_owned()),
+        "batch_update_clips" => ("Updated".to_owned(), "クリップ一括編集".to_owned()),
+        "validate_creative_brief" => ("Checked".to_owned(), "制作要件の整合性".to_owned()),
+        "verify_user_requirements" => ("Verified".to_owned(), "確定条件の充足確認".to_owned()),
+        "search_editing_knowledge" => ("Researched".to_owned(), "制作知識カタログ".to_owned()),
         "list_media_assets" | "inspect_media_folder" => {
             let folder_hint = arguments
                 .get("path")
@@ -1901,8 +1963,35 @@ fn handle_agent_proposal(
         }
     };
 
+    // AI が verify_user_requirements を呼び忘れても、ホスト所有の確定要件がある場合は必ず検証する
+    if let Some(ref brief) = state.confirmed_brief {
+        let mut preview_doc = state.sandbox.base_document().clone();
+        let mut dispatcher = crate::timeline::dispatcher::CommandDispatcher::new();
+        if let Err(err) = dispatcher.dispatch(&mut preview_doc, &command) {
+            let _ = event_tx.send(AgentHostEvent::AgentError {
+                code: "proposal_validation_failed".to_owned(),
+                message: err.to_string(),
+                recoverable: true,
+            });
+            return;
+        }
+        let report = crate::ai::creative_brief::verify_document_against_brief(
+            &preview_doc,
+            Some(state.sandbox.base_document()),
+            brief,
+        );
+        if !report.passed_required {
+            let _ = event_tx.send(AgentHostEvent::AgentError {
+                code: "user_requirements_violated".to_owned(),
+                message: report.failure_summary(),
+                recoverable: true,
+            });
+            return;
+        }
+    }
+
     if let Some(patch) = agent_memory_patch {
-        merge_json_patch(&mut state.agent_memory, patch);
+        let _ = apply_sanitized_memory_patch(&mut state.agent_memory, patch);
     }
     if let Some(ref bp) = blueprint {
         merge_json_patch(&mut state.agent_memory, json!({ "last_blueprint": bp }));
@@ -1917,6 +2006,18 @@ fn handle_agent_proposal(
         agent_memory: state.agent_memory.clone(),
         blueprint,
     });
+}
+
+/// AI から返却された `agent_memory_patch` をサニタイズして適用する。
+///
+/// 非オブジェクトパッチを拒否し、`confirmed_brief` キーの上書きを阻止する。
+fn apply_sanitized_memory_patch(target: &mut Value, patch: Value) -> bool {
+    let Value::Object(mut map) = patch else {
+        return false;
+    };
+    map.remove("confirmed_brief");
+    merge_json_patch(target, Value::Object(map));
+    true
 }
 
 fn merge_json_patch(target: &mut Value, patch: Value) {
@@ -2322,5 +2423,23 @@ mod tests {
         assert!(scope.validate_path(&registered).is_ok());
         assert!(scope.validate_path(&unregistered).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn apply_sanitized_memory_patch_blocks_confirmed_brief_and_non_objects() {
+        let mut memory = json!({ "goal": "test" });
+        assert!(!apply_sanitized_memory_patch(
+            &mut memory,
+            json!("overwrite")
+        ));
+        assert_eq!(memory, json!({ "goal": "test" }));
+
+        assert!(apply_sanitized_memory_patch(
+            &mut memory,
+            json!({ "confirmed_brief": { "version": 99 }, "note": "kept" })
+        ));
+        assert!(memory.get("confirmed_brief").is_none());
+        assert_eq!(memory["note"], "kept");
+        assert_eq!(memory["goal"], "test");
     }
 }

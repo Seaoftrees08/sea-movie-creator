@@ -6343,6 +6343,7 @@ dependencies = [
  "pollster",
  "rav1d",
  "rav1e",
+ "regex",
  "rubato",
  "schemars",
  "sea-agent-protocol",

@@ -1,5 +1,10 @@
 //! `sea-agent-director` 実バイナリを用いたエンドツーエンド結合テスト。
 
+mod p018_harness;
+mod q0_baseline;
+mod q1_requirements;
+mod q2_knowledge;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
@@ -481,6 +486,8 @@ impl AgentTool for MockExternalTtsTool {
 }
 
 #[test]
+// E2E 外部ツール承認・429 レート制限・再開までを一連で検証するため許容
+#[allow(clippy::too_many_lines)]
 fn dynamic_external_tool_approval_and_rate_limit_work_end_to_end()
 -> Result<(), Box<dyn std::error::Error>> {
     let reg = AgentPluginRegistry::discover_default();
@@ -552,6 +559,7 @@ fn dynamic_external_tool_approval_and_rate_limit_work_end_to_end()
         tool_registry: Some(toolbox),
         extra_extensions: Vec::new(),
         project_dir: None,
+        confirmed_brief: None,
     })?;
 
     // 1) Manual モードのため ExternalSideEffect 実行前に承認要求で一時停止する
@@ -845,6 +853,7 @@ fn director_preserves_thinking_blocks_and_handles_ask_user_skip()
         tool_registry: None,
         extra_extensions: Vec::new(),
         project_dir: None,
+        confirmed_brief: None,
     })?;
 
     let mut ask_ok_on_skip = false;
@@ -989,6 +998,7 @@ fn director_stops_safely_on_audit_vision_unsupported() -> Result<(), Box<dyn std
         tool_registry: None,
         extra_extensions: Vec::new(),
         project_dir: None,
+        confirmed_brief: None,
     })?;
     let summary2 = recv_runner_until(&runner2, Duration::from_secs(10), |ev| {
         if let AgentHostEvent::Proposal {
@@ -1072,6 +1082,7 @@ fn director_stops_safely_when_provider_lacks_vision_capability()
         tool_registry: None,
         extra_extensions: Vec::new(),
         project_dir: None,
+        confirmed_brief: None,
     })?;
     let summary3 = recv_runner_until(&runner3, Duration::from_secs(10), |ev| {
         if let AgentHostEvent::Proposal {

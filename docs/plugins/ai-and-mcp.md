@@ -180,6 +180,13 @@ sea-movie-creator mcp --project path/to/project.smc.json
 - `HostToAgentMessage::LlmResponse.thinking_blocks` / `AgentLlmMessage.thinking_blocks`: Anthropic 拡張思考等で返却された署名付き思考ブロック（`AgentThinkingBlock { thinking, signature }`）を次ターンへそのまま引き回すための任意配列。
 - `AgentLlmToolCall.thought_signature`: Gemini 等が返すツール呼び出しに紐づく思考署名文字列（任意）。
 - 既存の `CallTool` / `AskUser` に対する VS Code 風アクティビティ（開始・完了・実処理時間計測）は本体機能モジュール [`src/ai/agent_host.rs`](../../src/ai/agent_host.rs) がホスト側で生成するため、プラグイン側へ新しい必須メッセージは課しません。
+- `HostToAgentMessage::{StartTask, ResumeSession, FollowUp}` には任意フィールド `max_steps_per_turn: Option<u32>` が追加され（`#[serde(default, skip_serializing_if = "Option::is_none")]`）、ホスト設定の上限をエージェント側反復ループへ連動できます。
+- 本体標準ホストツール（[`src/ai/toolbox.rs`](../../src/ai/toolbox.rs)）では、以下のツールおよび拡張引数が利用可能です。
+  - `query_timeline_clips`（`ReadOnly`）: Vision 不要の軽量クリップ・字幕検索・集計（`kind`, `font_size_lt`, `outline_width_lt`, `text_regex`, `time_range_frames`, `limit`）。
+  - `batch_update_subtitles` / `batch_update_clips`（`DraftMutation`）: フィルタ一致クリップを単一 Undo の `EditCommand::Batch` へ決定論展開し、`post_check` 定量検証サマリを返却。
+  - `audit_timeline_slides`（`ReadOnly`）: 既存引数に加え `clip_ids`, `time_range_frames`, `subtitle_query`（AND 結合）およびセッション内キャッシュ制御（`use_cache`, `only_changed`, `force_refresh`）に対応。
+  - `validate_creative_brief` / `verify_user_requirements`（`ReadOnly`）: 制作要件 (`CreativeBrief`) の矛盾・尺不足検証と、確定条件（総尺・固定区間静止・無音・禁止/必須素材・手動編集保護）との全件照合。ホスト側に確定要件がある場合、AI が検証ツールを呼び忘れても `Proposal` 適用直前に必ず検証され、違反時は `user_requirements_violated` で保留されます。
+  - `search_editing_knowledge`（`ReadOnly`）: オフライン同梱の制作知識カタログ（式場・縦型広告・YouTube・日本語字幕）を用途・媒体・タグで検索し、出典・例外・版付きで返却（確定要件と競合する候補は自動除外）。
 
 ### 2.5 テスト用フィクスチャ
 

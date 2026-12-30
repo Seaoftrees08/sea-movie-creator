@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 
 use crate::protocol_io::{AgentLlmReply, AgentTransport, RpcError};
 
-const MAX_DYNAMIC_TOOL_STEPS: u32 = 12;
+const DEFAULT_DYNAMIC_TOOL_STEPS: u32 = 20;
+const UNLIMITED_DYNAMIC_TOOL_STEPS_CAP: u32 = 40;
+const MAX_CONSECUTIVE_SAME_ERRORS: u32 = 3;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CONTEXT_IMAGES_SUMMARY: usize = 64;
 const MAX_RECENT_FOLLOWUPS: usize = 10;
@@ -46,6 +48,9 @@ pub struct DirectorMemory {
     /// これまでに走査したフォルダパス一覧。
     #[serde(default)]
     pub inspected_folders: Vec<String>,
+    /// 取り込み完了済みの正規化フォルダキー一覧（再走査スキップ判定用）。
+    #[serde(default)]
+    pub ingested_folders: Vec<String>,
     /// 発見された BGM 等音声アセット情報一覧。
     #[serde(default)]
     pub discovered_audios: Vec<DiscoveredAudioMeta>,
@@ -143,6 +148,46 @@ pub struct AnalyzedImageMeta {
     pub vision_analyzed: bool,
 }
 
+/// ホスト設定 `max_steps_per_turn` をプラグイン側の実効反復上限へ変換する。
+#[must_use]
+pub fn effective_dynamic_tool_steps(configured: Option<u32>) -> u32 {
+    match configured {
+        Some(0) => UNLIMITED_DYNAMIC_TOOL_STEPS_CAP,
+        Some(n) => n.clamp(4, 100),
+        None => DEFAULT_DYNAMIC_TOOL_STEPS,
+    }
+}
+
+/// 既読フォルダ照合用にパスを正規化する（Windows では大文字・小文字を区別しない）。
+#[must_use]
+pub fn normalize_folder_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let resolved = std::fs::canonicalize(trimmed)
+        .map_or_else(|_| trimmed.to_owned(), |p| p.display().to_string());
+    if cfg!(windows) {
+        resolved.to_ascii_lowercase()
+    } else {
+        resolved
+    }
+}
+
+/// フォローアップ指示に明示的なフォルダ再スキャン要求が含まれているか判定する。
+#[must_use]
+pub fn is_explicit_rescan_request(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "再スキャン",
+        "フォルダ再読込",
+        "再読み込み",
+        "新しい写真を追加",
+        "rescan",
+        "re-scan",
+        "reload folder",
+    ]
+    .iter()
+    .any(|kw| prompt.contains(kw) || lower.contains(kw))
+}
+
 /// ホストとの常駐セッション中に保持するランタイムコンテキスト。
 pub struct DirectorSession {
     /// ホストが申告した能力スナップショット。
@@ -151,6 +196,8 @@ pub struct DirectorSession {
     pub memory: DirectorMemory,
     /// 最新のタイムライン要約。
     pub timeline_summary: String,
+    /// ホスト設定から渡された 1 ターンあたりステップ上限。
+    pub max_steps_per_turn: Option<u32>,
 }
 
 impl DirectorSession {
@@ -166,6 +213,7 @@ impl DirectorSession {
             capabilities,
             memory,
             timeline_summary,
+            max_steps_per_turn: None,
         }
     }
 
@@ -209,8 +257,23 @@ impl DirectorSession {
     ) -> ControlFlow<()> {
         self.timeline_summary = timeline_summary;
         if !attached_folders.is_empty() {
-            // 追加フォルダがあればまず走査＆Vision 解析を取り込む
-            if let Err(err) = ingest_folders_and_vision(self, transport, prompt, attached_folders) {
+            let force_rescan = is_explicit_rescan_request(prompt);
+            let folders_to_ingest: Vec<String> = if force_rescan {
+                attached_folders.to_vec()
+            } else {
+                attached_folders
+                    .iter()
+                    .filter(|f| {
+                        let key = normalize_folder_key(f);
+                        !self.memory.ingested_folders.contains(&key)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if !folders_to_ingest.is_empty()
+                && let Err(err) =
+                    ingest_folders_and_vision(self, transport, prompt, &folders_to_ingest)
+            {
                 return handle_rpc_failure(self, transport, err);
             }
         }
@@ -297,6 +360,15 @@ fn run_folder_story_workflow(
     // ステップ 3: ユーザー希望を統合したヒントを使って Vision 解析バッチを実行
     let vision_hint = build_vision_theme_hint(goal, session.memory.user_preferences.as_ref());
     let vision_warning = run_vision_analysis_batches(session, transport, &vision_hint, true)?;
+    if vision_warning.is_none()
+        || session
+            .memory
+            .analyzed_images
+            .iter()
+            .all(|img| img.vision_analyzed)
+    {
+        mark_folders_ingested(session, attached_folders);
+    }
 
     // ステップ 4: MovieBlueprint 生成＋最大 3 回自律修正＋Proposal 送出
     transport.status("4/4 タイムライン構成案を設計・検証中...", Some(4), Some(4));
@@ -335,8 +407,26 @@ fn ingest_folders_and_vision(
         return Ok(());
     }
     let vision_hint = build_vision_theme_hint(goal_hint, session.memory.user_preferences.as_ref());
-    let _ = run_vision_analysis_batches(session, transport, &vision_hint, false)?;
+    let vision_warning = run_vision_analysis_batches(session, transport, &vision_hint, false)?;
+    if vision_warning.is_none()
+        || session
+            .memory
+            .analyzed_images
+            .iter()
+            .all(|img| img.vision_analyzed)
+    {
+        mark_folders_ingested(session, attached_folders);
+    }
     Ok(())
+}
+
+fn mark_folders_ingested(session: &mut DirectorSession, folders: &[String]) {
+    for folder in folders {
+        let key = normalize_folder_key(folder);
+        if !session.memory.ingested_folders.contains(&key) {
+            session.memory.ingested_folders.push(key);
+        }
+    }
 }
 
 fn scan_attached_folders(
@@ -1389,6 +1479,7 @@ fn run_dynamic_tool_loop(
     transport.status("指示内容を解析して調整プランを実行中...", None, None);
 
     let system_prompt = build_followup_system_prompt(session);
+    let max_steps = effective_dynamic_tool_steps(session.max_steps_per_turn);
     let mut state = DynamicToolLoopState {
         tools_snapshot: transport.available_tools.clone(),
         updated_blueprint: None,
@@ -1396,13 +1487,17 @@ fn run_dynamic_tool_loop(
         self_repair_attempted: false,
         user_declined_or_cancelled_edit: false,
         blocked_by_vision_unsupported: false,
+        max_steps,
+        last_error_sig: None,
+        consecutive_error_count: 0,
+        consecutive_error_abort: false,
     };
     let mut final_text = String::new();
     let mut completed_by_model = false;
 
-    for step in 0..MAX_DYNAMIC_TOOL_STEPS {
+    for step in 0..max_steps {
         // 最終ステップで ask_user を許すと回答を受領しても次の LLM ターンが回らないため除外する
-        let tools_for_llm = if step + 1 < MAX_DYNAMIC_TOOL_STEPS {
+        let tools_for_llm = if step + 1 < max_steps {
             build_dynamic_tools_with_ask_user(&state.tools_snapshot)
         } else {
             state.tools_snapshot.clone()
@@ -1448,20 +1543,30 @@ fn run_dynamic_tool_loop(
         });
 
         dispatch_dynamic_tool_calls(session, transport, step, tool_calls, &mut state)?;
+        if state.consecutive_error_abort {
+            "同じツールエラーが 3 回連続したため、無限リトライを防ぐ目的で処理を停止しました。条件を見直すか、具体的な指示を追加してお試しください。"
+                .clone_into(&mut final_text);
+            completed_by_model = true;
+            break;
+        }
     }
 
     if !completed_by_model {
         transport.status(
-            "ツール反復上限（12 ステップ）に到達したため現在のドラフトで確定します。",
-            Some(MAX_DYNAMIC_TOOL_STEPS),
-            Some(MAX_DYNAMIC_TOOL_STEPS),
+            format!(
+                "ツール反復上限（{max_steps} ステップ）に到達したため現在のドラフトで確定します。"
+            ),
+            Some(max_steps),
+            Some(max_steps),
         );
         if final_text.trim().is_empty() {
-            "最大反復回数（12 ステップ）に到達したため、ここまでの調整結果で提案を作成しました。"
-                .clone_into(&mut final_text);
+            final_text = format!(
+                "最大反復回数（{max_steps} ステップ）に到達したため、ここまでの調整結果で提案を作成しました。"
+            );
         } else {
-            final_text.push_str(
-                "\n\n（※ 最大反復回数 12 ステップ到達のため現在のドラフトで提案を確定しました）",
+            let _ = write!(
+                final_text,
+                "\n\n（※ 最大反復回数 {max_steps} ステップ到達のため現在のドラフトで提案を確定しました）"
             );
         }
     }
@@ -1489,7 +1594,7 @@ fn dispatch_dynamic_tool_calls(
     state: &mut DynamicToolLoopState,
 ) -> Result<(), RpcError> {
     if let Some(ask_pos) = tool_calls.iter().position(|c| c.name == "ask_user") {
-        if step + 1 >= MAX_DYNAMIC_TOOL_STEPS {
+        if step + 1 >= state.max_steps {
             for call in tool_calls {
                 push_skipped_tool_result(&mut state.messages, call.id);
             }
@@ -1524,7 +1629,7 @@ fn try_queue_self_repair(
     if state.user_declined_or_cancelled_edit || state.blocked_by_vision_unsupported {
         return Ok(false);
     }
-    let has_remaining_steps = step + 1 < MAX_DYNAMIC_TOOL_STEPS;
+    let has_remaining_steps = step + 1 < state.max_steps;
     let repair_candidate = !state.self_repair_attempted
         && has_remaining_steps
         && (looks_like_inline_edit_json(text) || has_edit_intent(prompt));
@@ -1565,6 +1670,8 @@ fn try_queue_self_repair(
     Ok(true)
 }
 
+// 動的ツールループの独立した停止・ガード状態フラグをフラットに保持するため許容
+#[allow(clippy::struct_excessive_bools)]
 struct DynamicToolLoopState {
     tools_snapshot: Vec<sea_agent_protocol::AgentToolSpec>,
     updated_blueprint: Option<Value>,
@@ -1572,6 +1679,10 @@ struct DynamicToolLoopState {
     self_repair_attempted: bool,
     user_declined_or_cancelled_edit: bool,
     blocked_by_vision_unsupported: bool,
+    max_steps: u32,
+    last_error_sig: Option<(String, String)>,
+    consecutive_error_count: u32,
+    consecutive_error_abort: bool,
 }
 
 fn push_skipped_tool_result(messages: &mut Vec<AgentLlmMessage>, tool_call_id: String) {
@@ -1751,7 +1862,7 @@ fn execute_builtin_ask_user_tool(
     transport.status(
         format!("ユーザーへ確認中: {title}"),
         Some(step + 1),
-        Some(MAX_DYNAMIC_TOOL_STEPS),
+        Some(state.max_steps),
     );
     let answer = transport.ask_user(title, message, fields, choices, allow_skip)?;
     // 最新回答に基づいて編集中止フラグを更新する（再確認で承諾された場合にも解除できるよう上書き）
@@ -1789,7 +1900,7 @@ fn execute_single_dynamic_tool_call(
     transport.status(
         format!("ツール実行中: {name} ..."),
         Some(step + 1),
-        Some(MAX_DYNAMIC_TOOL_STEPS),
+        Some(state.max_steps),
     );
     let mut normalized_bp: Option<Value> = None;
     if name == "compile_movie_blueprint"
@@ -1817,13 +1928,31 @@ fn execute_single_dynamic_tool_call(
             if let Some(bp) = normalized_bp {
                 state.updated_blueprint = Some(bp);
             }
+            state.last_error_sig = None;
+            state.consecutive_error_count = 0;
             serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned())
         }
         Err(RpcError::Remote(err)) => {
             if name == "audit_timeline_slides" && is_vision_unsupported_error(&err) {
                 state.blocked_by_vision_unsupported = true;
             }
-            json!({ "error": err }).to_string()
+            let sig = (name.clone(), err.trim().to_ascii_lowercase());
+            if state.last_error_sig.as_ref() == Some(&sig) {
+                state.consecutive_error_count = state.consecutive_error_count.saturating_add(1);
+            } else {
+                state.last_error_sig = Some(sig);
+                state.consecutive_error_count = 1;
+            }
+            if state.consecutive_error_count >= MAX_CONSECUTIVE_SAME_ERRORS {
+                state.consecutive_error_abort = true;
+                json!({
+                    "error": err,
+                    "guard_warning": "同じツール・同じエラーが 3 回連続したためループを安全停止します。"
+                })
+                .to_string()
+            } else {
+                json!({ "error": err }).to_string()
+            }
         }
         Err(other) => return Err(other),
     };
@@ -2049,8 +2178,13 @@ fn build_followup_system_prompt(session: &DirectorSession) -> String {
     format!(
         "You are sea-agent-director, an autonomous editing agent for sea-movie-creator.\n\
          Use the provided host tools to inspect the timeline, call newly installed extension tools if relevant, \
-         modify existing clips/subtitles via `apply_draft_edit_command`, or recompile the overall structure via `compile_movie_blueprint`.\n\
-         CRITICAL: To modify the timeline, you MUST invoke `apply_draft_edit_command` or `compile_movie_blueprint` via tool calls. \
+         modify existing clips/subtitles via `batch_update_subtitles` / `batch_update_clips` / `apply_draft_edit_command`, or recompile the overall structure via `compile_movie_blueprint`.\n\
+         Tool routing order (CRITICAL for speed & reliability):\n\
+         1. To inspect clip/subtitle properties, counts, or text WITHOUT Vision cost, call `query_timeline_clips` FIRST.\n\
+         2. To update styles (font size, outline color/width, font, color, position) or replace text across multiple/all subtitles, ALWAYS call `batch_update_subtitles` (or `batch_update_clips` for common clip params) in ONE call instead of spamming individual `apply_draft_edit_command` calls. Use `exclude_name_prefixes` / `layer_names` to preserve year labels when requested.\n\
+         3. Call `audit_timeline_slides` ONLY when inspecting actual image content or orientation is required, and narrow scope with `slide_indices` / `clip_ids` / `subtitle_query` / `only_changed: true` whenever possible.\n\
+         CRITICAL: Before finalizing plans with confirmed requirements, call `validate_creative_brief` / `verify_user_requirements` when available. Never re-add forbidden assets if a proposal comes back empty.\n\
+         CRITICAL: To modify the timeline, you MUST invoke a DraftMutation tool (`batch_update_subtitles`, `batch_update_clips`, `apply_draft_edit_command`, or `compile_movie_blueprint`). \
          Writing `EditCommand` or ```json blocks in plain text does NOT modify the timeline.\n\
          CRITICAL: When user clarification or selection is needed before editing (e.g., ambiguous photo number, rotation angle, or confirmation), \
          call the `ask_user` tool IMMEDIATELY and ALONE in that turn BEFORE generating edit commands or writing a long explanation.\n\
@@ -2178,6 +2312,7 @@ mod tests {
     fn normalize_blueprint_resolves_filenames_and_attaches_bgm() {
         let session = DirectorSession {
             capabilities: Value::Null,
+            max_steps_per_turn: None,
             memory: DirectorMemory {
                 analyzed_images: vec![
                     AnalyzedImageMeta {
@@ -2300,6 +2435,7 @@ mod tests {
             capabilities: Value::Null,
             memory: DirectorMemory::default(),
             timeline_summary: "180s timeline".to_owned(),
+            max_steps_per_turn: None,
         };
         let msgs = build_initial_dynamic_messages(
             &session,
@@ -2471,6 +2607,7 @@ mod tests {
             capabilities: Value::Null,
             memory: DirectorMemory::default(),
             timeline_summary: String::new(),
+            max_steps_per_turn: None,
         };
         let followup = build_followup_system_prompt(&session);
         assert!(followup.contains("companion_backdrop_updates"));
@@ -2558,10 +2695,26 @@ mod tests {
             capabilities: Value::Null,
             memory: DirectorMemory::default(),
             timeline_summary: String::new(),
+            max_steps_per_turn: None,
         };
         let prompt = build_followup_system_prompt(&session);
         assert!(prompt.contains("audit_timeline_slides"));
+        assert!(prompt.contains("query_timeline_clips"));
+        assert!(prompt.contains("batch_update_subtitles"));
         assert!(prompt.contains("recommended_rotation_deg"));
         assert!(prompt.contains("recommended_scale_x_param"));
+    }
+
+    #[test]
+    fn effective_steps_and_rescan_detection_work() {
+        assert_eq!(effective_dynamic_tool_steps(Some(0)), 40);
+        assert_eq!(effective_dynamic_tool_steps(Some(2)), 4);
+        assert_eq!(effective_dynamic_tool_steps(Some(250)), 100);
+        assert_eq!(effective_dynamic_tool_steps(Some(30)), 30);
+        assert_eq!(effective_dynamic_tool_steps(None), 20);
+
+        assert!(is_explicit_rescan_request("フォルダを再スキャンして"));
+        assert!(is_explicit_rescan_request("新しい写真を追加したので見て"));
+        assert!(!is_explicit_rescan_request("すべての字幕に青縁4pxを付けて"));
     }
 }

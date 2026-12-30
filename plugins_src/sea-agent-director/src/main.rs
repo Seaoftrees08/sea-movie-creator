@@ -43,6 +43,8 @@ fn main() {
     }
 }
 
+// ホストからの全メッセージ種別を1箇所でディスパッチするため許容
+#[allow(clippy::too_many_lines)]
 fn dispatch_host_message(
     transport: &mut AgentTransport<'_>,
     session: &mut Option<DirectorSession>,
@@ -58,6 +60,7 @@ fn dispatch_host_message(
             tools,
             timeline_summary,
             agent_memory,
+            max_steps_per_turn,
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -73,6 +76,7 @@ fn dispatch_host_message(
             transport.available_tools = tools;
             let mut ctx =
                 DirectorSession::from_host_init(capabilities, agent_memory, timeline_summary);
+            ctx.max_steps_per_turn = max_steps_per_turn;
             let flow = ctx.handle_start_task(transport, &goal, &attached_folders, &attached_clips);
             if matches!(flow, ControlFlow::Break(())) {
                 return ControlFlow::Break(());
@@ -85,6 +89,7 @@ fn dispatch_host_message(
             tools,
             timeline_summary,
             agent_memory,
+            max_steps_per_turn,
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -98,7 +103,9 @@ fn dispatch_host_message(
                 return ControlFlow::Break(());
             }
             transport.available_tools = tools;
-            let ctx = DirectorSession::from_host_init(capabilities, agent_memory, timeline_summary);
+            let mut ctx =
+                DirectorSession::from_host_init(capabilities, agent_memory, timeline_summary);
+            ctx.max_steps_per_turn = max_steps_per_turn;
             *session = Some(ctx);
             transport.status(
                 "保存済みセッションを復元しました。続けて調整指示を入力できます。",
@@ -111,8 +118,12 @@ fn dispatch_host_message(
             attached_folders,
             attached_clips,
             timeline_summary,
+            max_steps_per_turn,
         } => {
             if let Some(ctx) = session.as_mut() {
+                if max_steps_per_turn.is_some() {
+                    ctx.max_steps_per_turn = max_steps_per_turn;
+                }
                 return ctx.handle_follow_up(
                     transport,
                     &prompt,

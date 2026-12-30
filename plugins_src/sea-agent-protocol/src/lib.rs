@@ -171,6 +171,9 @@ pub enum HostToAgentMessage {
         /// 引き継ぐセッション記憶（初期値は空オブジェクト等）。
         #[serde(default)]
         agent_memory: Value,
+        /// 1 ターンあたりのツール対話ステップ上限（`0` はホスト設定上の無制限扱い）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_steps_per_turn: Option<u32>,
     },
     /// 保存済みセッションの復元指示（プラグイン側メモリとホスト状態を再同期）。
     ResumeSession {
@@ -188,6 +191,9 @@ pub enum HostToAgentMessage {
         /// 永続化されていた `agent_memory`。
         #[serde(default)]
         agent_memory: Value,
+        /// 1 ターンあたりのツール対話ステップ上限（`0` はホスト設定上の無制限扱い）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_steps_per_turn: Option<u32>,
     },
     /// 同一常駐セッション上でのフォローアップ調整指示（構成適用後の微調整等）。
     FollowUp {
@@ -201,6 +207,9 @@ pub enum HostToAgentMessage {
         attached_clips: Vec<String>,
         /// 最新のタイムライン要約テキスト。
         timeline_summary: String,
+        /// 1 ターンあたりのツール対話ステップ上限（`0` はホスト設定上の無制限扱い）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_steps_per_turn: Option<u32>,
     },
     /// `ask_user` に対するユーザー回答の返送。
     UserAnswer {
@@ -456,6 +465,7 @@ mod tests {
                 }],
                 timeline_summary: "empty".to_owned(),
                 agent_memory: json!({}),
+                max_steps_per_turn: Some(20),
             },
             HostToAgentMessage::UserAnswer {
                 request_id: "ask_1".to_owned(),
@@ -474,6 +484,7 @@ mod tests {
                 attached_folders: Vec::new(),
                 attached_clips: Vec::new(),
                 timeline_summary: "slides=10".to_owned(),
+                max_steps_per_turn: None,
             },
             HostToAgentMessage::Cancel {
                 reason: Some("user_clicked_stop".to_owned()),
@@ -622,6 +633,17 @@ mod tests {
         let parsed_msg: AgentLlmMessage =
             serde_json::from_str(legacy_msg).map_err(io::Error::other)?;
         assert_eq!(parsed_msg.thinking_blocks, Vec::<AgentThinkingBlock>::new());
+
+        // 旧 FollowUp JSON（max_steps_per_turn 欠落）も後方互換で読めること
+        let legacy_followup = r#"{"type":"follow_up","prompt":"ok","timeline_summary":"empty"}"#;
+        let parsed_followup: HostToAgentMessage =
+            serde_json::from_str(legacy_followup).map_err(io::Error::other)?;
+        match parsed_followup {
+            HostToAgentMessage::FollowUp {
+                max_steps_per_turn, ..
+            } => assert_eq!(max_steps_per_turn, None),
+            other => return Err(io::Error::other(format!("unexpected variant: {other:?}"))),
+        }
         Ok(())
     }
 }

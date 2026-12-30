@@ -1,13 +1,13 @@
 # [018] エージェントハーネス高度化設計書（決定論バルク編集・軽量クエリ・選別＆キャッシュ監査・既読フォルダ保護）
 
-- **ステータス**: Draft
+- **ステータス**: Implemented
 - **作成日**: 2026-11-25
 - **更新日**: 2026-12-30
 - **関連ドキュメント**:
-  - 自律エージェントプラグイン基盤＆構成コンパイラ設計書（完了済み）: [`completed/012-agentic-plugin-architecture.md`](completed/012-agentic-plugin-architecture.md)
-  - 外部プラグイン向け SDK・プロトコル互換性ポリシー: [`011-plugin-protocol-compatibility-policy.md`](011-plugin-protocol-compatibility-policy.md)
-  - AI プラグイン・MCP 利用ガイド: [`../docs/plugins/ai-and-mcp.md`](../docs/plugins/ai-and-mcp.md)
-  - 関連先行設計（`main` へ統合済み）: [`completed/015-ai-activity-ui-and-early-ask.md`](completed/015-ai-activity-ui-and-early-ask.md)・[`completed/016-ai-vision-audit-exif-and-token-compression.md`](completed/016-ai-vision-audit-exif-and-token-compression.md)・[`completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md`](completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md)
+  - 自律エージェントプラグイン基盤＆構成コンパイラ設計書（完了済み）: [`completed/012-agentic-plugin-architecture.md`](012-agentic-plugin-architecture.md)
+  - 外部プラグイン向け SDK・プロトコル互換性ポリシー: [`011-plugin-protocol-compatibility-policy.md`](../011-plugin-protocol-compatibility-policy.md)
+  - AI プラグイン・MCP 利用ガイド: [`../docs/plugins/ai-and-mcp.md`](../../docs/plugins/ai-and-mcp.md)
+  - 関連先行設計（`main` へ統合済み）: [`completed/015-ai-activity-ui-and-early-ask.md`](015-ai-activity-ui-and-early-ask.md)・[`completed/016-ai-vision-audit-exif-and-token-compression.md`](016-ai-vision-audit-exif-and-token-compression.md)・[`completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md`](017-editor-ux-timeline-follow-preview-backdrop-json-hl.md)
 
 ---
 
@@ -29,13 +29,13 @@
 
 ### 1.1 実コード確認結果（現状箇所）
 
-- [`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs): 初回構成適用後も `AiChatState::attached_folders` が自動クリアされず、フォローアップのたびに `send_follow_up` へ同フォルダが再送される。
-- [`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs):
+- [`src/ui/ai_chat_panel.rs`](../../src/ui/ai_chat_panel.rs): 初回構成適用後も `AiChatState::attached_folders` が自動クリアされず、フォローアップのたびに `send_follow_up` へ同フォルダが再送される。
+- [`plugins_src/sea-agent-director/src/director.rs`](../../plugins_src/sea-agent-director/src/director.rs):
   - `DirectorSession::handle_follow_up` が `!attached_folders.is_empty()` だけで即 `ingest_folders_and_vision` を呼び出す。
   - `run_dynamic_tool_loop` の上限が定数 `MAX_DYNAMIC_TOOL_STEPS = 12` に固定されており、ホスト設定 `runtime_settings.max_steps_per_turn` が渡っていない。
-- [`src/ai/toolbox.rs`](../src/ai/toolbox.rs): タイムライン変更ツールが個別コマンド手書き型の `compile_movie_blueprint` と `apply_draft_edit_command` のみで、フィルタ条件付きの一括更新ツール・軽量クリップクエリツールが存在しない。
-- [`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs): `execute_audit_timeline_slides` は `slide_indices` による絞り込みはあるものの、`clip_ids`・`time_range_frames`・`subtitle_query`・差分/キャッシュ機構を持たない。
-- [`src/timeline/command.rs`](../src/timeline/command.rs)・[`src/media/visual_properties.rs`](../src/media/visual_properties.rs):
+- [`src/ai/toolbox.rs`](../../src/ai/toolbox.rs): タイムライン変更ツールが個別コマンド手書き型の `compile_movie_blueprint` と `apply_draft_edit_command` のみで、フィルタ条件付きの一括更新ツール・軽量クリップクエリツールが存在しない。
+- [`src/ai/vision_audit.rs`](../../src/ai/vision_audit.rs): `execute_audit_timeline_slides` は `slide_indices` による絞り込みはあるものの、`clip_ids`・`time_range_frames`・`subtitle_query`・差分/キャッシュ機構を持たない。
+- [`src/timeline/command.rs`](../../src/timeline/command.rs)・[`src/media/visual_properties.rs`](../../src/media/visual_properties.rs):
   - `ParameterPath` には `SubtitleText`, `SubtitleFontFamily`, `SubtitleFontSize`, `SubtitleTextColor`, `SubtitleOutlineColor`, `SubtitleOutlineWidth`, `SubtitleAlignment`, `X`, `Y`, `ScaleX`, `ScaleY`, `RotationDeg`, `Opacity` 等が定義済みで、`EditCommand::Batch` による単一 Undo 適用が可能。
 
 ---
@@ -44,15 +44,15 @@
 
 > [!NOTE]
 > **用語区分（リポジトリ規約準拠）**:
-> - **機能モジュール（Feature Module）**: `sea-movie-creator` 本体に組み込まれる `src/ai/bulk_edit.rs`（新設）、`src/ai/timeline_query.rs`（新設）、[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)、[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)、[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)、[`src/ai/mod.rs`](../src/ai/mod.rs)、[`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs)、[`Cargo.toml`](../Cargo.toml)。
-> - **プロトコル / プラグイン（Plugin）**: 着脱可能な外部エージェントプロトコルと基準プラグインである [`plugins_src/sea-agent-protocol/src/lib.rs`](../plugins_src/sea-agent-protocol/src/lib.rs) および [`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs)。
+> - **機能モジュール（Feature Module）**: `sea-movie-creator` 本体に組み込まれる `src/ai/bulk_edit.rs`（新設）、`src/ai/timeline_query.rs`（新設）、[`src/ai/vision_audit.rs`](../../src/ai/vision_audit.rs)、[`src/ai/toolbox.rs`](../../src/ai/toolbox.rs)、[`src/ai/agent_host.rs`](../../src/ai/agent_host.rs)、[`src/ai/mod.rs`](../../src/ai/mod.rs)、[`src/ui/ai_chat_panel.rs`](../../src/ui/ai_chat_panel.rs)、[`Cargo.toml`](../../Cargo.toml)。
+> - **プロトコル / プラグイン（Plugin）**: 着脱可能な外部エージェントプロトコルと基準プラグインである [`plugins_src/sea-agent-protocol/src/lib.rs`](../../plugins_src/sea-agent-protocol/src/lib.rs) および [`plugins_src/sea-agent-director/src/director.rs`](../../plugins_src/sea-agent-director/src/director.rs)。
 
 ### 対象（In Scope）
 
-1. **決定論バルク編集ツール（`batch_update_subtitles` / `batch_update_clips`）** の新設（`src/ai/bulk_edit.rs`・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）。
-2. **軽量テキストクエリ＆集計ツール（`query_timeline_clips`）** の新設（`src/ai/timeline_query.rs`・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）。
-3. **`audit_timeline_slides` の選別フィルタ拡張＋セッション内 Vision 監査キャッシュ**（[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)・[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)）。
-4. **案 A（初回取り込み完了後のフォルダ添付自動解除）＋既読フォルダ再走査ガード＋ステップ上限連動＋連続エラーガード＋3 段階ルーティングプロンプト**（[`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs)・[`plugins_src/sea-agent-protocol/src/lib.rs`](../plugins_src/sea-agent-protocol/src/lib.rs)・[`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs)）。
+1. **決定論バルク編集ツール（`batch_update_subtitles` / `batch_update_clips`）** の新設（`src/ai/bulk_edit.rs`・[`src/ai/toolbox.rs`](../../src/ai/toolbox.rs)）。
+2. **軽量テキストクエリ＆集計ツール（`query_timeline_clips`）** の新設（`src/ai/timeline_query.rs`・[`src/ai/toolbox.rs`](../../src/ai/toolbox.rs)）。
+3. **`audit_timeline_slides` の選別フィルタ拡張＋セッション内 Vision 監査キャッシュ**（[`src/ai/vision_audit.rs`](../../src/ai/vision_audit.rs)・[`src/ai/agent_host.rs`](../../src/ai/agent_host.rs)）。
+4. **案 A（初回取り込み完了後のフォルダ添付自動解除）＋既読フォルダ再走査ガード＋ステップ上限連動＋連続エラーガード＋3 段階ルーティングプロンプト**（[`src/ui/ai_chat_panel.rs`](../../src/ui/ai_chat_panel.rs)・[`plugins_src/sea-agent-protocol/src/lib.rs`](../../plugins_src/sea-agent-protocol/src/lib.rs)・[`plugins_src/sea-agent-director/src/director.rs`](../../plugins_src/sea-agent-director/src/director.rs)）。
 
 ### 対象外（Out of Scope）
 
@@ -198,7 +198,7 @@
 
 ### 4.3 柱 3: `audit_timeline_slides` の選別拡張＋セッション内監査キャッシュ
 
-#### 選別引数の拡張（[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)・[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)）
+#### 選別引数の拡張（[`src/ai/toolbox.rs`](../../src/ai/toolbox.rs)・[`src/ai/vision_audit.rs`](../../src/ai/vision_audit.rs)）
 既存の `slide_indices`, `check_subtitle_mismatch`, `check_orientation`, `focus_hint` を維持したまま、以下の任意引数を追加する（複数フィルタ指定時は **AND 結合** とし、応答内の `total_slides` は常にタイムライン全体の実スライド数を維持する）：
 - `clip_ids: Option<Vec<String>>` — 指定画像クリップ ID に対応するスライドのみ監査
 - `time_range_frames: Option<{ start: u64, end: u64 }>` — `start < end` を検証し半開区間 `[start, end)` と重なるスライドのみ監査
@@ -208,7 +208,7 @@
 - `force_refresh: bool`（既定 `false`）— キャッシュを無視して Vision 再実行しキャッシュを上書き更新
 - **フラグ優先順位**: `force_refresh: true` は `use_cache` および `only_changed` より優先され常に全対象を再監査する。また `use_cache: false` 指定時はキャッシュ参照（および `only_changed` によるスキップ）を無効化する。
 
-#### `VisionAuditCache` 設計（[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)・[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）
+#### `VisionAuditCache` 設計（[`src/ai/vision_audit.rs`](../../src/ai/vision_audit.rs)・[`src/ai/agent_host.rs`](../../src/ai/agent_host.rs)・[`src/ai/toolbox.rs`](../../src/ai/toolbox.rs)）
 - **保持場所と受け渡し経路**:
   - `CoordinatorState::vision_audit_cache: VisionAuditCache`（常駐セッション単位で保持・最大 256 エントリ FIFO/LRU 上限）として保持する。
   - `AiProvider` トレイト自体は現在アクティブなモデル名を保持しないため、`ToolExecutionContext` に `pub llm_model_name: Option<&'a str>` および `pub vision_audit_cache: Option<&'a mut VisionAuditCache>` を追加し、`CoordinatorState::execute_registered_tool` から `llm_model_name: Some(self.model_name.as_str())` を明示的に引き渡す。
@@ -245,17 +245,17 @@ flowchart TD
     PROP --> UI["ui/ai_chat_panel (案 A): フォルダ添付あり成功時は attached_folders.clear()"]
 ```
 
-1. **案 A（UI 側フォルダ添付チップ自動解除: [`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs)）**:
+1. **案 A（UI 側フォルダ添付チップ自動解除: [`src/ui/ai_chat_panel.rs`](../../src/ui/ai_chat_panel.rs)）**:
    - エージェント送信開始時（`start_agent_prompt_with_provider`）に「このターンで `attached_folders` を送信したか（送信時フォルダ一覧スナップショット等）」を `AiChatState` に記録する。
    - `handle_agent_proposal_event` で `Proposal` が届いた際、そのターンがフォルダ取り込みを完了していた場合（かつ現在の `attached_folders` が送信時と一致している場合）は `self.ai_chat.attached_folders.clear()` を実行し、ステータス／システム注記で「取り込み済みフォルダの添付を解除しました（編集・監査はプロジェクト内素材から継続可能）」と案内する。
    - **安全ガード**: 送信後にユーザーが手動で別フォルダへ変更していた場合や、`AgentError` / `Cancel` で中断した場合は `attached_folders` を消さず、そのままワンクリックで再試行できるようにする。
 
-2. **多層防御（プラグイン側既読フォルダ保護: [`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs)）**:
+2. **多層防御（プラグイン側既読フォルダ保護: [`plugins_src/sea-agent-director/src/director.rs`](../../plugins_src/sea-agent-director/src/director.rs)）**:
    - `DirectorMemory` に `#[serde(default)] pub ingested_folders: Vec<String>` を追加。
    - `scan_attached_folders` 完了時にフォルダパスを正規化（`canonicalize` 可能なら正規パス、失敗時は `trim` パス。Windows 環境では大文字・小文字を区別せず同一判定）したうえで `ingested_folders` へ重複なく記録する。
    - `DirectorSession::handle_follow_up` では、渡された `attached_folders` のうち同正規化基準で **未取り込み（`!ingested_folders.contains(...)`）のものだけ** を抽出し、すべて既読かつプロンプトに明示的な再スキャン語（「再スキャン」「フォルダ再読込」「新しい写真を追加」等）が無ければ `ingest_folders_and_vision` をスキップする。
 
-3. **ステップ上限連動（[`plugins_src/sea-agent-protocol/src/lib.rs`](../plugins_src/sea-agent-protocol/src/lib.rs)・[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)・[`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs)）**:
+3. **ステップ上限連動（[`plugins_src/sea-agent-protocol/src/lib.rs`](../../plugins_src/sea-agent-protocol/src/lib.rs)・[`src/ai/agent_host.rs`](../../src/ai/agent_host.rs)・[`plugins_src/sea-agent-director/src/director.rs`](../../plugins_src/sea-agent-director/src/director.rs)）**:
    - `HostToAgentMessage::{StartTask, ResumeSession, FollowUp}` へ以下を追加（後方互換）：
      ```rust
      /// 1 ターンあたりのツール対話ステップ上限（`0` はホスト設定上の無制限扱い）。
@@ -264,7 +264,7 @@ flowchart TD
      ```
    - `CoordinatorState` は `StartTask` / `ResumeSession` に加えて毎回の `FollowUp` でも最新の `runtime_settings.max_steps_per_turn` を送出し、セッション途中の `UpdateRuntime` 設定変更が次ターンから即時反映されるようにする。
    - **ホスト側・プラグイン側のステップ定義整合（案 1 採用）**:
-     - `CoordinatorState::check_step_budget()`（[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)）の `turn_step_count` は **LLM 呼び出し（`handle_llm_chat`）単位のみ** をカウントする定義へ見直し、`director.rs` 側の `run_dynamic_tool_loop` 反復上限と 1:1 で一致させる。
+     - `CoordinatorState::check_step_budget()`（[`src/ai/agent_host.rs`](../../src/ai/agent_host.rs)）の `turn_step_count` は **LLM 呼び出し（`handle_llm_chat`）単位のみ** をカウントする定義へ見直し、`director.rs` 側の `run_dynamic_tool_loop` 反復上限と 1:1 で一致させる。
      - これにより、1 反復内で `handle_llm_chat` と複数回の `handle_call_tool` を実行してもホスト側が先に `max_steps_exceeded` で強制終了せず、プラグイン側の最終ステップ（`step + 1 == max_steps` で `ask_user` 除外）による安全収束へ確実に到達できる。
      - `handle_call_tool` の暴走防止用には別カウンタ `turn_tool_call_count`（上限 `max(effective_steps * 4, 160)` 程度）を設けて安全側の上限も維持する。
    - `director.rs` の `effective_dynamic_tool_steps(configured: Option<u32>) -> u32`:
@@ -317,7 +317,7 @@ flowchart TD
 
 ## 7. テスト計画・受け入れ基準
 
-### [019 AI 動画制作](019-ai-movie-quality.md) との分担
+### [019 AI 動画制作](../019-ai-movie-quality.md) との分担
 
 - 018 は検索、一括変更、選別監査、再読込防止の共通機能を提供する。下記 Phase 1〜4 は単独で完了可能。019 の Q0 は既存の 012・016 を対象に先行できる。
 - 019 はシーンから対象クリップ ID を解決し、018 の `query_timeline_clips` → `batch_update_subtitles` / `batch_update_clips` → `post_check` を再利用する。範囲外の変更、必須対象のスキップ、適用直前の条件違反は 019 のホスト側で検出する。

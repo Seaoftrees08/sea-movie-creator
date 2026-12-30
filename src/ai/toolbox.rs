@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
+use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
 use crate::ai::context_builder::build_timeline_context;
+use crate::ai::creative_brief::{
+    CreativeBrief, execute_validate_creative_brief, execute_verify_user_requirements,
+};
+use crate::ai::editing_knowledge::execute_search_editing_knowledge;
 use crate::ai::media_inspector::{
     AllowedFolderScope, ContactSheetInput, ContactSheetOptions, ThumbnailEncodeOptions,
     build_contact_sheet_jpeg_base64_skipping_errors, encode_thumbnail_jpeg_base64_with_options,
@@ -22,7 +27,8 @@ use crate::ai::provider::{
     AgentRuntimeSettings, AiAgentTurnRequest, AiContentPart, AiError, AiProvider, AiTokenUsage,
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
-use crate::ai::vision_audit::execute_audit_timeline_slides;
+use crate::ai::timeline_query::execute_query_timeline_clips;
+use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
 use crate::timeline::command::EditCommand;
 use crate::timeline::dispatcher::CommandDispatcher;
@@ -167,6 +173,12 @@ pub struct ToolExecutionContext<'a> {
     pub sandbox: &'a mut DraftSandbox,
     /// Vision 解析ツール等が利用する選択中 LLM プロバイダ（任意）。
     pub llm_provider: Option<&'a dyn AiProvider>,
+    /// 現在選択中の LLM モデル名（監査キャッシュキーの分離に使用・任意）。
+    pub llm_model_name: Option<&'a str>,
+    /// セッション単位の Vision 監査キャッシュ（任意）。
+    pub vision_audit_cache: Option<&'a mut VisionAuditCache>,
+    /// ホストが確定・所有する制作要件（`CreativeBrief`・任意）。
+    pub confirmed_brief: Option<&'a CreativeBrief>,
     /// ランタイム設定（スロットリング・バッチ上限等）。
     pub runtime_settings: &'a AgentRuntimeSettings,
     /// 前回 LLM 呼び出し完了時刻への可変参照（`min_llm_interval_ms` 制御用）。
@@ -258,13 +270,19 @@ impl HostToolRegistry {
         let mut reg = Self::new();
         reg.register(Box::new(GetCapabilitiesTool));
         reg.register(Box::new(GetTimelineSummaryTool));
+        reg.register(Box::new(QueryTimelineClipsTool));
         reg.register(Box::new(InspectMediaFolderTool));
         reg.register(Box::new(InspectImagesVisionTool));
         reg.register(Box::new(AuditTimelineSlidesTool));
         reg.register(Box::new(CompileMovieBlueprintTool));
+        reg.register(Box::new(BatchUpdateSubtitlesTool));
+        reg.register(Box::new(BatchUpdateClipsTool));
         reg.register(Box::new(ApplyDraftEditCommandTool));
         reg.register(Box::new(ResetDraftToLiveTool));
         reg.register(Box::new(ValidateDraftPlanTool));
+        reg.register(Box::new(ValidateCreativeBriefTool));
+        reg.register(Box::new(VerifyUserRequirementsTool));
+        reg.register(Box::new(SearchEditingKnowledgeTool));
         reg
     }
 
@@ -432,6 +450,24 @@ impl AgentTool for AuditTimelineSlidesTool {
                         "items": { "type": "integer", "minimum": 1 },
                         "description": "監査する 1-based スライド番号一覧（省略時は全スライド）"
                     },
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "監査対象とする画像クリップ ID 一覧（他フィルタと AND 結合）"
+                    },
+                    "time_range_frames": {
+                        "type": "object",
+                        "properties": { "start": { "type": "integer", "minimum": 0 }, "end": { "type": "integer", "minimum": 1 } },
+                        "required": ["start", "end"],
+                        "description": "半開区間 [start, end) と重なるスライドのみ監査"
+                    },
+                    "subtitle_query": {
+                        "type": "string",
+                        "description": "重複字幕テキストに部分一致するスライドのみ監査"
+                    },
+                    "use_cache": { "type": "boolean", "default": true },
+                    "only_changed": { "type": "boolean", "default": false },
+                    "force_refresh": { "type": "boolean", "default": false },
                     "check_subtitle_mismatch": { "type": "boolean", "default": true },
                     "check_orientation": { "type": "boolean", "default": true },
                     "focus_hint": { "type": "string", "description": "ユーザーが特に気にしている点" }
@@ -1103,6 +1139,187 @@ impl AgentTool for CompileMovieBlueprintTool {
     }
 }
 
+struct QueryTimelineClipsTool;
+
+impl AgentTool for QueryTimelineClipsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "query_timeline_clips".to_owned(),
+            category: "inspection".to_owned(),
+            description: "Vision API を使わずにタイムライン上の全クリップ／字幕を検索・集計します（文字サイズ・縁取り幅・正規表現・時間範囲フィルタ対応）。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["all", "subtitle", "image", "video", "audio"], "default": "all" },
+                    "layer_ids": { "type": "array", "items": { "type": "string" } },
+                    "layer_names": { "type": "array", "items": { "type": "string" } },
+                    "clip_ids": { "type": "array", "items": { "type": "string" } },
+                    "name_contains": { "type": "string" },
+                    "text_contains": { "type": "string" },
+                    "text_regex": { "type": "string" },
+                    "font_size_lt": { "type": "number" },
+                    "outline_width_lt": { "type": "number" },
+                    "time_range_frames": {
+                        "type": "object",
+                        "properties": { "start": { "type": "integer", "minimum": 0 }, "end": { "type": "integer", "minimum": 1 } },
+                        "required": ["start", "end"]
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_query_timeline_clips(args, ctx)
+    }
+}
+
+struct BatchUpdateSubtitlesTool;
+
+impl AgentTool for BatchUpdateSubtitlesTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "batch_update_subtitles".to_owned(),
+            category: "timeline".to_owned(),
+            description: "条件に一致する複数の字幕クリップのスタイル（文字サイズ・最小/最大クランプ・フォント・文字色・縁取り色/太さ・揃え・座標・不透明度）とテキスト置換（部分一致/正規表現/トリム）を 1 バッチで決定論適用し、post_check 定量検証サマリを返します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "object",
+                        "description": "対象字幕の絞り込み条件（すべて任意、未指定時は全字幕対象）",
+                        "properties": {
+                            "layer_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_names": { "type": "array", "items": { "type": "string" } },
+                            "clip_ids": { "type": "array", "items": { "type": "string" } },
+                            "include_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "exclude_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "text_contains": { "type": "string" },
+                            "text_regex": { "type": "string" },
+                            "time_range_frames": {
+                                "type": "object",
+                                "properties": {
+                                    "start": { "type": "integer", "minimum": 0 },
+                                    "end": { "type": "integer", "minimum": 1 }
+                                },
+                                "required": ["start", "end"]
+                            }
+                        }
+                    },
+                    "style": {
+                        "type": "object",
+                        "description": "指定フィールドのみ一括更新（font_size と min/max_font_size は併用不可）",
+                        "properties": {
+                            "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "min_font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "max_font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "font_family": { "type": "string" },
+                            "text_color": { "description": "#RRGGBB/#RRGGBBAA、色名、[r,g,b(,a)]、または {r,g,b(,a)}" },
+                            "outline_color": { "description": "#RRGGBB/#RRGGBBAA、色名、[r,g,b(,a)]、または {r,g,b(,a)}" },
+                            "outline_width": { "type": "number", "minimum": 0, "maximum": 32 },
+                            "alignment": { "type": "string", "enum": ["left", "center", "right"] },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+                        }
+                    },
+                    "text_transforms": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "description": "字幕テキストへ記載順に適用する置換ルール配列",
+                        "items": {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": {
+                                "type": { "type": "string", "enum": ["literal_replace", "regex_replace", "trim"] },
+                                "find": { "type": "string", "description": "literal_replace 用の検索文字列（非空）" },
+                                "pattern": { "type": "string", "description": "regex_replace 用の正規表現パターン" },
+                                "replace": { "type": "string", "description": "置換後文字列" }
+                            }
+                        }
+                    },
+                    "allow_empty_text": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_batch_update_subtitles(args, ctx)
+    }
+}
+
+struct BatchUpdateClipsTool;
+
+impl AgentTool for BatchUpdateClipsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "batch_update_clips".to_owned(),
+            category: "timeline".to_owned(),
+            description: "条件に一致する複数クリップ（画像・動画・音声・字幕）の共通パラメータ（座標・拡大率・回転/相対回転・不透明度・色調・音量・パン・ミュート）を 1 バッチで決定論更新します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "object",
+                        "description": "対象クリップの絞り込み条件（すべて任意）",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["all", "image", "video", "audio", "subtitle"], "default": "all" },
+                            "clip_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_ids": { "type": "array", "items": { "type": "string" } },
+                            "name_contains": { "type": "string" },
+                            "include_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "exclude_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "time_range_frames": {
+                                "type": "object",
+                                "properties": {
+                                    "start": { "type": "integer", "minimum": 0 },
+                                    "end": { "type": "integer", "minimum": 1 }
+                                },
+                                "required": ["start", "end"]
+                            }
+                        }
+                    },
+                    "patch": {
+                        "type": "object",
+                        "description": "一括変更する共通パラメータ（rotation_deg と rotation_delta_deg は併用不可）",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "scale_x": { "type": "number" },
+                            "scale_y": { "type": "number" },
+                            "rotation_deg": { "type": "number" },
+                            "rotation_delta_deg": { "type": "number" },
+                            "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "brightness": { "type": "number" },
+                            "contrast": { "type": "number" },
+                            "saturation": { "type": "number" },
+                            "hue_deg": { "type": "number" },
+                            "gamma": { "type": "number" },
+                            "gain_db": { "type": "number" },
+                            "pan": { "type": "number" },
+                            "audio_muted": { "type": "boolean" }
+                        }
+                    },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_batch_update_clips(args, ctx)
+    }
+}
+
 struct ApplyDraftEditCommandTool;
 
 impl AgentTool for ApplyDraftEditCommandTool {
@@ -1204,6 +1421,84 @@ impl AgentTool for ValidateDraftPlanTool {
             resp["command"] = cmd_val;
         }
         Ok(resp)
+    }
+}
+
+struct ValidateCreativeBriefTool;
+
+impl AgentTool for ValidateCreativeBriefTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static BRIEF_SCHEMA: OnceLock<Value> = OnceLock::new();
+        let brief_schema = BRIEF_SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(CreativeBrief))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "validate_creative_brief".to_owned(),
+            category: "requirements".to_owned(),
+            description: "制作要件 (CreativeBrief) の矛盾・禁止素材競合・固定区間超過・写真枚数×最小表示秒数の尺不足を検証し、不足秒数と解決候補を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "brief": brief_schema,
+                    "available_asset_keys": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_validate_creative_brief(args, ctx)
+    }
+}
+
+struct VerifyUserRequirementsTool;
+
+impl AgentTool for VerifyUserRequirementsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "verify_user_requirements".to_owned(),
+            category: "requirements".to_owned(),
+            description: "現在のドラフトタイムラインをホスト保有の確定要件 (CreativeBrief) と全件照合し、総尺・固定区間静止・BGM禁止・必須/禁止素材・手動編集保護の合否を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_verify_user_requirements(args, ctx)
+    }
+}
+
+struct SearchEditingKnowledgeTool;
+
+impl AgentTool for SearchEditingKnowledgeTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "search_editing_knowledge".to_owned(),
+            category: "knowledge".to_owned(),
+            description: "オフライン同梱の制作知識カタログを用途・媒体・タグで検索し、出典 URL・例外・版付きで推奨事項を返します（ホスト確定要件と競合する候補は自動除外）。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "genre": { "type": "string" },
+                    "platform": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_search_editing_knowledge(args, ctx)
     }
 }
 
@@ -1323,6 +1618,9 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&mock_vision),
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_llm_call_at,
             cancelled: None,
@@ -1424,6 +1722,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_tool_input_schemas_expose_nested_properties_and_enums() -> Result<(), String> {
+        let registry = HostToolRegistry::with_builtin_tools();
+
+        let sub_schema = registry
+            .find_descriptor("batch_update_subtitles")
+            .ok_or("missing batch_update_subtitles")?
+            .input_schema;
+        let sub_props = &sub_schema["properties"];
+        assert!(sub_props["filter"]["properties"]["exclude_name_prefixes"].is_object());
+        assert!(sub_props["style"]["properties"]["alignment"]["enum"].is_array());
+        assert!(sub_props["text_transforms"]["items"]["properties"]["type"]["enum"].is_array());
+
+        let clip_schema = registry
+            .find_descriptor("batch_update_clips")
+            .ok_or("missing batch_update_clips")?
+            .input_schema;
+        let clip_props = &clip_schema["properties"];
+        assert!(clip_props["filter"]["properties"]["kind"]["enum"].is_array());
+        assert!(clip_props["patch"]["properties"]["rotation_delta_deg"].is_object());
+
+        let brief_schema = registry
+            .find_descriptor("validate_creative_brief")
+            .ok_or("missing validate_creative_brief")?
+            .input_schema;
+        let brief_props = &brief_schema["properties"]["brief"]["properties"];
+        assert!(brief_props["target_duration_seconds"].is_object());
+        assert!(brief_props["audio_policy"].is_object());
+        assert!(brief_props["fixed_segments"].is_object());
+        Ok(())
+    }
+
     struct FailingVisionTestProvider(String);
 
     impl AiProvider for FailingVisionTestProvider {
@@ -1478,6 +1808,9 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&mock_err),
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_at,
             cancelled: None,
