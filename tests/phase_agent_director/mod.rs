@@ -1,5 +1,6 @@
 //! `sea-agent-director` 実バイナリを用いたエンドツーエンド結合テスト。
 
+mod p018_harness;
 mod q0_baseline;
 
 use std::collections::BTreeMap;

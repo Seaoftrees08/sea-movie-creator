@@ -594,6 +594,7 @@ fn build_initial_host_message(
     agent_memory: &Value,
     tool_registry: &HostToolRegistry,
     extra_extensions: &[InstalledExtensionSummary],
+    max_steps_per_turn: u32,
 ) -> HostToAgentMessage {
     let wire_tools = wire_specs_from_registry(tool_registry);
     let mut caps = collect_host_capabilities(false);
@@ -609,6 +610,7 @@ fn build_initial_host_message(
             tools: wire_tools,
             timeline_summary: timeline_summary.to_owned(),
             agent_memory: agent_memory.clone(),
+            max_steps_per_turn: Some(max_steps_per_turn),
         }
     } else {
         HostToAgentMessage::StartTask {
@@ -624,6 +626,7 @@ fn build_initial_host_message(
             tools: wire_tools,
             timeline_summary: timeline_summary.to_owned(),
             agent_memory: agent_memory.clone(),
+            max_steps_per_turn: Some(max_steps_per_turn),
         }
     }
 }
@@ -662,6 +665,7 @@ impl AgentSessionRunner {
             &config.agent_memory,
             &tool_registry,
             &config.extra_extensions,
+            config.runtime_settings.max_steps_per_turn,
         );
 
         let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorMsg>();
@@ -698,6 +702,7 @@ impl AgentSessionRunner {
             vision_audit_cache: crate::ai::vision_audit::VisionAuditCache::new(),
             last_llm_call_at: None,
             turn_step_count: 0,
+            turn_tool_call_count: 0,
             pending_approvals: HashMap::new(),
             active_ask_targets: HashMap::new(),
             cancelled: Arc::clone(&cancelled),
@@ -907,6 +912,7 @@ struct CoordinatorState {
     vision_audit_cache: crate::ai::vision_audit::VisionAuditCache,
     last_llm_call_at: Option<Instant>,
     turn_step_count: u32,
+    turn_tool_call_count: u32,
     pending_approvals: HashMap<String, PendingApprovalCall>,
     active_ask_targets: HashMap<String, String>,
     cancelled: Arc<AtomicBool>,
@@ -971,6 +977,23 @@ impl CoordinatorState {
         if max_steps > 0 && self.turn_step_count > max_steps {
             return Err(format!(
                 "max_steps_per_turn ({max_steps}) exceeded in this turn"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_tool_call_budget(&mut self) -> Result<(), String> {
+        self.turn_tool_call_count = self.turn_tool_call_count.saturating_add(1);
+        let max_steps = self.runtime_settings.max_steps_per_turn;
+        let effective_steps = if max_steps == 0 {
+            40
+        } else {
+            max_steps.clamp(4, 100)
+        };
+        let tool_limit = effective_steps.saturating_mul(4).max(160);
+        if self.turn_tool_call_count > tool_limit {
+            return Err(format!(
+                "tool call budget ({tool_limit}) exceeded in this turn"
             ));
         }
         Ok(())
@@ -1253,6 +1276,7 @@ fn handle_follow_up_msg(
         return;
     }
     state.turn_step_count = 0;
+    state.turn_tool_call_count = 0;
     state.sandbox = DraftSandbox::new(payload.base_document);
     if !payload.attached_folders.is_empty() {
         let mut combined = state.attached_folders_raw.clone();
@@ -1275,6 +1299,7 @@ fn handle_follow_up_msg(
         attached_folders: folder_strings,
         attached_clips: payload.attached_clips,
         timeline_summary: payload.timeline_summary,
+        max_steps_per_turn: Some(state.runtime_settings.max_steps_per_turn),
     });
 }
 
@@ -1418,7 +1443,7 @@ fn handle_call_tool(
     arguments: Value,
     event_tx: &mpsc::Sender<AgentHostEvent>,
 ) {
-    if let Err(err) = state.check_step_budget() {
+    if let Err(err) = state.check_tool_call_budget() {
         let _ = state.send_to_child(&HostToAgentMessage::ToolResult {
             request_id,
             ok: false,
@@ -1526,6 +1551,12 @@ fn handle_llm_chat(
 pub fn describe_tool_activity(tool_name: &str, arguments: &Value) -> (String, String) {
     match tool_name {
         "get_timeline_summary" => ("Analyzed".to_owned(), "タイムライン構成".to_owned()),
+        "query_timeline_clips" => ("Searched".to_owned(), "クリップ・字幕集計".to_owned()),
+        "batch_update_subtitles" => ("Updated".to_owned(), "字幕一括編集".to_owned()),
+        "batch_update_clips" => ("Updated".to_owned(), "クリップ一括編集".to_owned()),
+        "validate_creative_brief" => ("Checked".to_owned(), "制作要件の整合性".to_owned()),
+        "verify_user_requirements" => ("Verified".to_owned(), "確定条件の充足確認".to_owned()),
+        "search_editing_knowledge" => ("Researched".to_owned(), "制作知識カタログ".to_owned()),
         "list_media_assets" | "inspect_media_folder" => {
             let folder_hint = arguments
                 .get("path")

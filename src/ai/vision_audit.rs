@@ -404,8 +404,8 @@ pub fn execute_audit_timeline_slides(
                 .cloned()
         {
             cache_hit_count += 1;
+            acc.cached_slide_indices.insert(slide.pair.slide_index);
             if !only_changed {
-                acc.cached_slide_indices.insert(slide.pair.slide_index);
                 acc.parsed_by_slide
                     .insert(slide.pair.slide_index, cached_item);
             }
@@ -1911,13 +1911,14 @@ mod tests {
         assert_eq!(second["cache_hit_count"], 1);
         assert_eq!(second["audits"][0]["cached"], true);
 
-        // only_changed: true 時はヒット分が除外され audited_count == 0
+        // only_changed: true 時はヒット分が除外され audited_count == 0 かつ skipped_slides == 0
         let changed = execute_audit_timeline_slides(
             &json!({ "clip_ids": ["C1"], "only_changed": true }),
             &mut ctx,
         )?;
         assert_eq!(changed["audited_count"], 0);
         assert_eq!(changed["cache_hit_count"], 1);
+        assert_eq!(changed["skipped_slides"].as_array().map(Vec::len), Some(0));
 
         // force_refresh: true 時はキャッシュを無視して再監査
         let refreshed = execute_audit_timeline_slides(

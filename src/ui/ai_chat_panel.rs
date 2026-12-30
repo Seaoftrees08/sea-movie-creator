@@ -425,6 +425,8 @@ pub struct AiChatState {
     pub selected_agent_id: Option<String>,
     /// コンポーザへ添付・許可されたローカルメディアフォルダ一覧。
     pub attached_folders: Vec<PathBuf>,
+    /// 現在のエージェントターン開始時に送信したフォルダ一覧スナップショット（案 A 自動解除用）。
+    pub pending_turn_sent_folders: Vec<PathBuf>,
     /// 現在の会話セッション ID（VS Code 風セッション保存・再開用）。
     pub session_id: String,
     /// セッション一覧に表示する見出し。
@@ -527,6 +529,7 @@ impl Default for AiChatState {
             attached_clip_ids: Vec::new(),
             selected_agent_id: None,
             attached_folders: Vec::new(),
+            pending_turn_sent_folders: Vec::new(),
             session_id: AiSessionStore::generate_session_id(),
             session_title: "新しいセッション".to_owned(),
             session_created_at_unix_secs: AiSessionStore::now_unix_secs(),
@@ -1801,6 +1804,9 @@ impl AppController {
         attached_clips: &[String],
     ) {
         self.ai_chat.selected_agent_id = Some(plugin.manifest.id.clone());
+        self.ai_chat
+            .pending_turn_sent_folders
+            .clone_from(&self.ai_chat.attached_folders);
 
         let mut tags = Vec::new();
         if !self.ai_chat.attached_folders.is_empty() {
@@ -2605,6 +2611,7 @@ impl AppController {
     fn handle_agent_exited_event(&mut self, reason: &str) -> (bool, bool) {
         self.ai_chat.agent_busy = false;
         self.ai_chat.agent_step_status = None;
+        self.ai_chat.pending_turn_sent_folders.clear();
         self.ai_chat.clear_pending_agent_interactions();
         if reason == "cancelled" {
             self.ai_chat.live_activity.reset();
@@ -2655,6 +2662,7 @@ impl AppController {
             .finalize_summary(self.ai_chat.elapsed_for_finalize(), false);
         self.ai_chat.agent_busy = false;
         self.ai_chat.agent_step_status = None;
+        self.ai_chat.pending_turn_sent_folders.clear();
         self.ai_chat.clear_pending_agent_interactions();
         let formatted = format!("[{code}] {message}");
         self.ai_chat.last_error = Some(formatted.clone());
@@ -2718,11 +2726,24 @@ impl AppController {
         self.ai_chat.streaming_preview.clear();
         self.ai_chat.last_error = None;
         self.ai_chat.agent_memory = agent_memory;
+        let cleared_attached_folders = !self.ai_chat.pending_turn_sent_folders.is_empty()
+            && self.ai_chat.attached_folders == self.ai_chat.pending_turn_sent_folders;
+        if cleared_attached_folders {
+            self.ai_chat.attached_folders.clear();
+        }
+        self.ai_chat.pending_turn_sent_folders.clear();
+        let folder_clear_note = cleared_attached_folders.then_some(
+            "\n\n※ 取り込み済みフォルダの添付を解除しました（編集・監査はプロジェクト内素材から継続可能）",
+        );
         if plan.is_no_op() {
             self.ai_chat.pending_proposal = None;
+            let mut body = summary_markdown;
+            if let Some(note) = folder_clear_note {
+                body.push_str(note);
+            }
             self.ai_chat.push_turn_with_activity(
                 AiRole::Assistant,
-                summary_markdown,
+                body,
                 Some(AiTurnBadge::CompletedNoChange),
                 activity,
             );
@@ -2742,6 +2763,9 @@ impl AppController {
             );
         } else {
             let mut body = summary_markdown;
+            if let Some(note) = folder_clear_note {
+                body.push_str(note);
+            }
             if !body.contains("承認して適用") && !body.contains("準備完了") {
                 body.push_str(
                     "\n\n✅ 編集案の作成が完了しました。下の「承認して適用」でタイムラインへ反映できます。",
@@ -5367,5 +5391,50 @@ mod tests {
             controller.ai_chat.take_scroll_request(),
             ChatScrollRequest::StickyIfNearBottom
         );
+    }
+
+    #[test]
+    fn plan_a_clears_attached_folders_only_on_matching_proposal() {
+        let mut controller = AppController::new();
+        let f1 = std::path::PathBuf::from("C:/photos/wedding");
+        let f2 = std::path::PathBuf::from("C:/photos/extra");
+        let empty_plan = || super::AiEditPlan {
+            raw_json: "{}".to_owned(),
+            command: crate::timeline::command::EditCommand::Batch {
+                commands: Vec::new(),
+            },
+            reply_note: None,
+            summary_lines: Vec::new(),
+            affected_targets: Vec::new(),
+        };
+
+        // 1) Proposal 成功時に送信時フォルダと一致していれば自動解除
+        controller.ai_chat.attached_folders = vec![f1.clone()];
+        controller.ai_chat.pending_turn_sent_folders = vec![f1.clone()];
+        controller.handle_agent_proposal_event(
+            "構成完了".to_owned(),
+            empty_plan(),
+            serde_json::json!({}),
+        );
+        assert!(controller.ai_chat.attached_folders.is_empty());
+        assert!(controller.ai_chat.pending_turn_sent_folders.is_empty());
+
+        // 2) ユーザーが送信後にフォルダを手動変更していた場合は保持
+        controller.ai_chat.attached_folders = vec![f2.clone()];
+        controller.ai_chat.pending_turn_sent_folders = vec![f1.clone()];
+        controller.handle_agent_proposal_event(
+            "構成完了".to_owned(),
+            empty_plan(),
+            serde_json::json!({}),
+        );
+        assert_eq!(controller.ai_chat.attached_folders, vec![f2]);
+        assert!(controller.ai_chat.pending_turn_sent_folders.is_empty());
+
+        // 3) エラー時は再試行できるよう attached_folders を保持
+        controller.ai_chat.attached_folders = vec![f1.clone()];
+        controller.ai_chat.pending_turn_sent_folders = vec![f1.clone()];
+        let _ = controller.handle_agent_error_event("rate_limited", "429", true);
+        assert_eq!(controller.ai_chat.attached_folders, vec![f1]);
+        assert!(controller.ai_chat.pending_turn_sent_folders.is_empty());
     }
 }
