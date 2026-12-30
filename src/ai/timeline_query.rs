@@ -578,6 +578,7 @@ mod tests {
             llm_provider: None,
             llm_model_name: None,
             vision_audit_cache: None,
+            confirmed_brief: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_call,
             cancelled: None,

@@ -13,6 +13,9 @@ use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
 use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
 use crate::ai::context_builder::build_timeline_context;
+use crate::ai::creative_brief::{
+    CreativeBrief, execute_validate_creative_brief, execute_verify_user_requirements,
+};
 use crate::ai::media_inspector::{
     AllowedFolderScope, ContactSheetInput, ContactSheetOptions, ThumbnailEncodeOptions,
     build_contact_sheet_jpeg_base64_skipping_errors, encode_thumbnail_jpeg_base64_with_options,
@@ -173,6 +176,8 @@ pub struct ToolExecutionContext<'a> {
     pub llm_model_name: Option<&'a str>,
     /// セッション単位の Vision 監査キャッシュ（任意）。
     pub vision_audit_cache: Option<&'a mut VisionAuditCache>,
+    /// ホストが確定・所有する制作要件（`CreativeBrief`・任意）。
+    pub confirmed_brief: Option<&'a CreativeBrief>,
     /// ランタイム設定（スロットリング・バッチ上限等）。
     pub runtime_settings: &'a AgentRuntimeSettings,
     /// 前回 LLM 呼び出し完了時刻への可変参照（`min_llm_interval_ms` 制御用）。
@@ -274,6 +279,8 @@ impl HostToolRegistry {
         reg.register(Box::new(ApplyDraftEditCommandTool));
         reg.register(Box::new(ResetDraftToLiveTool));
         reg.register(Box::new(ValidateDraftPlanTool));
+        reg.register(Box::new(ValidateCreativeBriefTool));
+        reg.register(Box::new(VerifyUserRequirementsTool));
         reg
     }
 
@@ -1326,6 +1333,50 @@ impl AgentTool for ValidateDraftPlanTool {
     }
 }
 
+struct ValidateCreativeBriefTool;
+
+impl AgentTool for ValidateCreativeBriefTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "validate_creative_brief".to_owned(),
+            category: "requirements".to_owned(),
+            description: "制作要件 (CreativeBrief) の矛盾・禁止素材競合・固定区間超過・写真枚数×最小表示秒数の尺不足を検証し、不足秒数と解決候補を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "brief": { "type": "object" },
+                    "available_asset_keys": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_validate_creative_brief(args, ctx)
+    }
+}
+
+struct VerifyUserRequirementsTool;
+
+impl AgentTool for VerifyUserRequirementsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "verify_user_requirements".to_owned(),
+            category: "requirements".to_owned(),
+            description: "現在のドラフトタイムラインをホスト保有の確定要件 (CreativeBrief) と全件照合し、総尺・固定区間静止・BGM禁止・必須/禁止素材・手動編集保護の合否を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_verify_user_requirements(args, ctx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1444,6 +1495,7 @@ mod tests {
             llm_provider: Some(&mock_vision),
             llm_model_name: None,
             vision_audit_cache: None,
+            confirmed_brief: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_llm_call_at,
             cancelled: None,
@@ -1601,6 +1653,7 @@ mod tests {
             llm_provider: Some(&mock_err),
             llm_model_name: None,
             vision_audit_cache: None,
+            confirmed_brief: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_at,
             cancelled: None,

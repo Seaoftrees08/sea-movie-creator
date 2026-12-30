@@ -513,6 +513,7 @@ enum CoordinatorMsg {
         approval_mode: AiApprovalMode,
         settings: AgentRuntimeSettings,
     },
+    SetConfirmedBrief(Option<crate::ai::creative_brief::CreativeBrief>),
     Shutdown,
 }
 
@@ -700,6 +701,7 @@ impl AgentSessionRunner {
             extra_extensions: config.extra_extensions,
             project_dir: config.project_dir,
             vision_audit_cache: crate::ai::vision_audit::VisionAuditCache::new(),
+            confirmed_brief: None,
             last_llm_call_at: None,
             turn_step_count: 0,
             turn_tool_call_count: 0,
@@ -800,6 +802,20 @@ impl AgentSessionRunner {
                 base_document,
                 timeline_summary,
             })
+            .map_err(|_| AgentPluginHostError::Transport("agent coordinator stopped".to_owned()))
+    }
+
+    /// ホストが正本として保有する確定制作要件（`CreativeBrief`）を設定・解除する。
+    ///
+    /// # Errors
+    ///
+    /// セッション終了時に [`AgentPluginHostError::Transport`] を返す。
+    pub fn set_confirmed_brief(
+        &self,
+        brief: Option<crate::ai::creative_brief::CreativeBrief>,
+    ) -> Result<(), AgentPluginHostError> {
+        self.cmd_tx
+            .send(CoordinatorMsg::SetConfirmedBrief(brief))
             .map_err(|_| AgentPluginHostError::Transport("agent coordinator stopped".to_owned()))
     }
 
@@ -910,6 +926,7 @@ struct CoordinatorState {
     extra_extensions: Vec<InstalledExtensionSummary>,
     project_dir: Option<PathBuf>,
     vision_audit_cache: crate::ai::vision_audit::VisionAuditCache,
+    confirmed_brief: Option<crate::ai::creative_brief::CreativeBrief>,
     last_llm_call_at: Option<Instant>,
     turn_step_count: u32,
     turn_tool_call_count: u32,
@@ -1043,6 +1060,7 @@ impl CoordinatorState {
                 llm_provider: Some(self.provider.as_ref()),
                 llm_model_name: Some(self.model_name.as_str()),
                 vision_audit_cache: Some(&mut self.vision_audit_cache),
+                confirmed_brief: self.confirmed_brief.as_ref(),
                 runtime_settings: &self.runtime_settings,
                 last_llm_call_at: &mut self.last_llm_call_at,
                 cancelled: Some(&self.cancelled),
@@ -1197,6 +1215,9 @@ fn run_coordinator_loop(
                 state.thinking_level = thinking_level;
                 state.approval_mode = approval_mode;
                 state.runtime_settings = settings;
+            }
+            CoordinatorMsg::SetConfirmedBrief(brief) => {
+                state.confirmed_brief = brief;
             }
             CoordinatorMsg::ChildMessage(agent_msg) => {
                 handle_agent_message(&mut state, agent_msg, event_tx);
@@ -1936,7 +1957,38 @@ fn handle_agent_proposal(
         }
     };
 
-    if let Some(patch) = agent_memory_patch {
+    // AI が verify_user_requirements を呼び忘れても、ホスト所有の確定要件がある場合は必ず検証する
+    if let Some(ref brief) = state.confirmed_brief {
+        let mut preview_doc = state.sandbox.base_document().clone();
+        let mut dispatcher = crate::timeline::dispatcher::CommandDispatcher::new();
+        if let Err(err) = dispatcher.dispatch(&mut preview_doc, &command) {
+            let _ = event_tx.send(AgentHostEvent::AgentError {
+                code: "proposal_validation_failed".to_owned(),
+                message: err.to_string(),
+                recoverable: true,
+            });
+            return;
+        }
+        let report = crate::ai::creative_brief::verify_document_against_brief(
+            &preview_doc,
+            Some(state.sandbox.base_document()),
+            brief,
+        );
+        if !report.passed_required {
+            let _ = event_tx.send(AgentHostEvent::AgentError {
+                code: "user_requirements_violated".to_owned(),
+                message: report.failure_summary(),
+                recoverable: true,
+            });
+            return;
+        }
+    }
+
+    if let Some(mut patch) = agent_memory_patch {
+        // AI からのメモリ更新パッチでホスト所有の確定要件を上書きさせない
+        if let Value::Object(ref mut map) = patch {
+            map.remove("confirmed_brief");
+        }
         merge_json_patch(&mut state.agent_memory, patch);
     }
     if let Some(ref bp) = blueprint {

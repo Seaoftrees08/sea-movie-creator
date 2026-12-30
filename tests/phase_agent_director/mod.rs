@@ -2,6 +2,7 @@
 
 mod p018_harness;
 mod q0_baseline;
+mod q1_requirements;
 
 use std::collections::BTreeMap;
 use std::fs;
