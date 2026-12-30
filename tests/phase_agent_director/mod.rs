@@ -1,5 +1,7 @@
 //! `sea-agent-director` 実バイナリを用いたエンドツーエンド結合テスト。
 
+mod q0_baseline;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;

@@ -10,6 +10,7 @@ pub mod planner;
 pub mod plugin_host;
 pub mod provider;
 pub mod providers;
+pub mod quality_baseline;
 pub mod session_store;
 pub mod settings;
 pub mod toolbox;
