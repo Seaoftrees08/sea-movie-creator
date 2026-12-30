@@ -40,6 +40,7 @@ use crate::ai::quality_review::{
     ContactSheetOptions as DraftContactSheetOptions, QualityCheckOptions,
     execute_check_draft_quality, execute_render_draft_contact_sheet,
 };
+use crate::ai::reference_style::{AnalyzeReferenceVideoArgs, execute_analyze_reference_video};
 use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
 use crate::ai::style_pack::{
     ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
@@ -416,6 +417,7 @@ impl HostToolRegistry {
         reg.register(Box::new(AnalyzeAudioBeatsTool));
         reg.register(Box::new(AlignCutsToBeatsTool));
         reg.register(Box::new(ApplyAudioDuckingTool));
+        reg.register(Box::new(AnalyzeReferenceVideoTool));
         reg
     }
 
@@ -1894,6 +1896,33 @@ impl AgentTool for ApplyAudioDuckingTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_apply_audio_ducking(args, ctx)
+    }
+}
+
+struct AnalyzeReferenceVideoTool;
+
+impl AgentTool for AnalyzeReferenceVideoTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AnalyzeReferenceVideoArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "analyze_reference_video".to_owned(),
+            category: "analysis".to_owned(),
+            description: "参考動画からカット長分布・代表配色・テンポ感の集計特徴のみを抽出します。"
+                .to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_analyze_reference_video(args, ctx)
     }
 }
 
