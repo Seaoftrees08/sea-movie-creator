@@ -576,6 +576,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_call,
             cancelled: None,

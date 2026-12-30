@@ -1,9 +1,10 @@
 //! タイムライン上の既存画像スライドと全重複字幕の Vision クロス監査＆向き自動再フィット計算。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 
@@ -15,6 +16,7 @@ use crate::ai::media_inspector::{
 use crate::ai::provider::{
     AiAgentTurnRequest, AiContentPart, AiProvider, AiTokenUsage, AiTurnMessage, VisionPackingMode,
 };
+use crate::ai::timeline_query::{parse_string_list, parse_time_range_filter};
 use crate::ai::toolbox::{ToolExecutionContext, classify_vision_api_error};
 use crate::core::animation::AnimatedParameter;
 use crate::media::visual_properties::VisualProperties;
@@ -22,6 +24,124 @@ use crate::timeline::document::{ClipKind, ProjectDocument};
 
 const SECOND_PASS_SINGLE_EDGE_PX: u32 = 448;
 const ORTHOGONAL_TOLERANCE_DEG: f64 = 1.0;
+const MAX_VISION_AUDIT_CACHE_ENTRIES: usize = 256;
+
+/// `audit_timeline_slides` のセッション内 Vision 判定キャッシュキー。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VisionAuditCacheKey {
+    provider_id: String,
+    model_name: String,
+    canonical_asset_path: String,
+    file_len_bytes: u64,
+    file_modified_epoch_nanos: Option<u128>,
+    pre_rotation_deg: Option<i32>,
+    overlapping_subtitles_digest: String,
+    check_subtitles: bool,
+    check_orientation: bool,
+    focus_hint: String,
+}
+
+/// セッション単位で生 Vision 判定（`ParsedAuditItem`）を保持する FIFO 上限付きキャッシュ。
+///
+/// 最終出力の回転推奨角・拡大率・背景更新案は毎回最新 `ProjectDocument` から再計算するため、
+/// 他クリップ変更後の陳腐化を防ぎつつ不要な Vision API 再呼び出しだけを回避します。
+#[derive(Debug, Default)]
+pub struct VisionAuditCache {
+    entries: HashMap<VisionAuditCacheKey, ParsedAuditItem>,
+    order: VecDeque<VisionAuditCacheKey>,
+}
+
+impl VisionAuditCache {
+    /// 空の監査キャッシュを生成する。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 現在の保持エントリ数を返す。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// キャッシュが空かどうかを返す。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// すべてのキャッシュエントリを破棄する。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// [`Self::clear`] のエイリアス（全件無効化）。
+    pub fn invalidate_all(&mut self) {
+        self.clear();
+    }
+
+    fn get(&self, key: &VisionAuditCacheKey) -> Option<&ParsedAuditItem> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: VisionAuditCacheKey, item: ParsedAuditItem) {
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(item);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let key_copy = e.key().clone();
+                e.insert(item);
+                self.order.push_back(key_copy);
+                while self.entries.len() > MAX_VISION_AUDIT_CACHE_ENTRIES {
+                    if let Some(oldest) = self.order.pop_front() {
+                        self.entries.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_audit_cache_key(
+    provider: &dyn AiProvider,
+    model_name: Option<&str>,
+    slide: &PreparedSlide<'_>,
+    cfg: &AuditPassConfig<'_>,
+) -> VisionAuditCacheKey {
+    let canonical =
+        std::fs::canonicalize(&slide.asset_path).unwrap_or_else(|_| slide.asset_path.clone());
+    let (file_len_bytes, file_modified_epoch_nanos) =
+        std::fs::metadata(&canonical)
+            .ok()
+            .map_or((0, None), |meta| {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos());
+                (meta.len(), nanos)
+            });
+    let mut sub_parts = Vec::with_capacity(slide.pair.overlapping_subtitles.len());
+    for sub in &slide.pair.overlapping_subtitles {
+        sub_parts.push(format!("{}={}", sub.clip_id, sub.text));
+    }
+    VisionAuditCacheKey {
+        provider_id: provider.id().to_owned(),
+        model_name: model_name.unwrap_or_else(|| provider.id()).to_owned(),
+        canonical_asset_path: canonical.display().to_string(),
+        file_len_bytes,
+        file_modified_epoch_nanos,
+        pre_rotation_deg: slide.pre_rotation_deg,
+        overlapping_subtitles_digest: sub_parts.join("\x1f"),
+        check_subtitles: cfg.check_subtitles,
+        check_orientation: cfg.check_orientation,
+        focus_hint: cfg.focus_hint.unwrap_or("").trim().to_owned(),
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ParsedAuditItem {
@@ -171,6 +291,8 @@ pub(crate) fn scale_animated_parameter(param: &AnimatedParameter, ratio: f64) ->
 /// # Errors
 ///
 /// Vision 非対応プロバイダ、キャンセル、または通信失敗時にエラーメッセージを返す。
+// フィルタ解析・キャッシュ照合・2段階Vision監査・最終レコード再構築を1トランザクションで見通すため許容
+#[allow(clippy::too_many_lines)]
 pub fn execute_audit_timeline_slides(
     args: &Value,
     ctx: &mut ToolExecutionContext<'_>,
@@ -183,15 +305,65 @@ pub fn execute_audit_timeline_slides(
     };
 
     let target_indices = parse_slide_indices_arg(args)?;
+    let target_clip_ids = parse_string_list(args.get("clip_ids"), "clip_ids")?;
+    let time_range =
+        parse_time_range_filter(args.get("time_range_frames"), "audit_timeline_slides")?;
+    let subtitle_query = args
+        .get("subtitle_query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let force_refresh = args["force_refresh"].as_bool().unwrap_or(false);
+    let use_cache = !force_refresh
+        && args
+            .get("use_cache")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    let only_changed = use_cache && args["only_changed"].as_bool().unwrap_or(false);
+
     let doc = ctx.sandbox.draft_document().clone();
     let all_pairs = build_timeline_slide_pairs(&doc, ctx.project_dir);
     let total_slides = all_pairs.len();
     let filtered: Vec<&TimelineSlidePairSummary> = all_pairs
         .iter()
         .filter(|pair| {
-            target_indices
+            if target_indices
                 .as_ref()
-                .is_none_or(|list| list.contains(&pair.slide_index))
+                .is_some_and(|list| !list.contains(&pair.slide_index))
+            {
+                return false;
+            }
+            if target_clip_ids
+                .as_ref()
+                .is_some_and(|list| !list.iter().any(|id| id == &pair.image_clip_id))
+            {
+                return false;
+            }
+            if time_range.is_some_and(|r| {
+                let Some(clip) = doc
+                    .layers
+                    .iter()
+                    .find(|l| l.id.as_str() == pair.image_layer_id)
+                    .and_then(|l| l.clips.iter().find(|c| c.id.as_str() == pair.image_clip_id))
+                else {
+                    return false;
+                };
+                let start = clip.timeline_start.get();
+                let end = start.saturating_add(clip.duration.get());
+                !r.overlaps(start, end)
+            }) {
+                return false;
+            }
+            if subtitle_query.as_deref().is_some_and(|q| {
+                !pair
+                    .overlapping_subtitles
+                    .iter()
+                    .any(|sub| sub.text.contains(q))
+            }) {
+                return false;
+            }
+            true
         })
         .collect();
 
@@ -201,6 +373,8 @@ pub fn execute_audit_timeline_slides(
             "total_slides": total_slides,
             "audited_count": 0,
             "second_pass_count": 0,
+            "cache_hit_count": 0,
+            "vision_api_called_count": 0,
             "skipped_slides": [],
             "parse_warnings": [],
         }));
@@ -210,24 +384,70 @@ pub fn execute_audit_timeline_slides(
     let pass_cfg = build_audit_pass_config(args, ctx);
     let mut acc = AuditRunState {
         parsed_by_slide: HashMap::new(),
+        cached_slide_indices: std::collections::HashSet::new(),
         skipped_slides,
         parse_warnings: Vec::new(),
     };
-    let mut second_pass_count = 0_usize;
 
-    if !prepared.is_empty() {
-        run_first_pass_audit(provider, &prepared, &pass_cfg, ctx, &mut acc)?;
-        second_pass_count =
-            run_second_pass_refinements(provider, &prepared, &pass_cfg, ctx, &mut acc)?;
+    let model_name_owned = ctx.llm_model_name.map(str::to_owned);
+    let mut cache_keys: HashMap<usize, VisionAuditCacheKey> = HashMap::new();
+    let mut uncached_prepared: Vec<PreparedSlide<'_>> = Vec::new();
+    let mut cache_hit_count = 0_usize;
+
+    for slide in prepared {
+        let key = build_audit_cache_key(provider, model_name_owned.as_deref(), &slide, &pass_cfg);
+        if use_cache
+            && let Some(cached_item) = ctx
+                .vision_audit_cache
+                .as_deref()
+                .and_then(|c| c.get(&key))
+                .cloned()
+        {
+            cache_hit_count += 1;
+            if !only_changed {
+                acc.cached_slide_indices.insert(slide.pair.slide_index);
+                acc.parsed_by_slide
+                    .insert(slide.pair.slide_index, cached_item);
+            }
+            continue;
+        }
+        cache_keys.insert(slide.pair.slide_index, key);
+        uncached_prepared.push(slide);
     }
 
-    let audits = build_final_audit_records(&doc, &prepared, &pass_cfg, &mut acc);
+    let mut second_pass_count = 0_usize;
+    let vision_api_called_count = uncached_prepared.len();
+
+    if !uncached_prepared.is_empty() {
+        run_first_pass_audit(provider, &uncached_prepared, &pass_cfg, ctx, &mut acc)?;
+        second_pass_count =
+            run_second_pass_refinements(provider, &uncached_prepared, &pass_cfg, ctx, &mut acc)?;
+        if let Some(cache) = ctx.vision_audit_cache.as_deref_mut() {
+            for slide in &uncached_prepared {
+                let idx = slide.pair.slide_index;
+                if let (Some(parsed), Some(key)) =
+                    (acc.parsed_by_slide.get(&idx), cache_keys.remove(&idx))
+                {
+                    cache.insert(key, parsed.clone());
+                }
+            }
+        }
+    }
+
+    let (mut report_slides, _) = prepare_accessible_slides(&filtered, ctx.folder_scope);
+    if only_changed {
+        report_slides.retain(|s| !acc.cached_slide_indices.contains(&s.pair.slide_index));
+    }
+
+    let audits = build_final_audit_records(&doc, &report_slides, &pass_cfg, &mut acc);
 
     Ok(json!({
         "audits": audits,
         "total_slides": total_slides,
         "audited_count": audits.len(),
         "second_pass_count": second_pass_count,
+        "cache_hit_count": cache_hit_count,
+        "vision_api_called_count": vision_api_called_count,
         "skipped_slides": acc.skipped_slides,
         "parse_warnings": acc.parse_warnings,
     }))
@@ -235,6 +455,7 @@ pub fn execute_audit_timeline_slides(
 
 struct AuditRunState {
     parsed_by_slide: HashMap<usize, ParsedAuditItem>,
+    cached_slide_indices: std::collections::HashSet<usize>,
     skipped_slides: Vec<Value>,
     parse_warnings: Vec<String>,
 }
@@ -961,6 +1182,7 @@ fn build_final_audit_records(
             "subtitle_matches_image": subtitle_matches,
             "subtitle_mismatch_reason": mismatch_reason,
             "recommended_subtitle": recommended_subtitle,
+            "cached": acc.cached_slide_indices.contains(&pair.slide_index),
         }));
     }
     records
@@ -1336,6 +1558,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&provider),
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_at,
             cancelled: None,
@@ -1405,6 +1629,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&provider),
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_at,
             cancelled: None,
@@ -1484,6 +1710,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&provider),
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_at,
             cancelled: None,
@@ -1595,6 +1823,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut bd_sandbox,
             llm_provider: Some(&bd_provider),
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &bd_settings,
             last_llm_call_at: &mut bd_last,
             cancelled: None,
@@ -1610,6 +1840,93 @@ mod tests {
             .ok_or("parse_warnings")?;
         assert_ne!(warnings.len(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn selective_filters_and_vision_audit_cache_work() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = TempDirGuard::create("cache_filter")?;
+        let p1 = guard.0.join("sakura.jpg");
+        let p2 = guard.0.join("ocean.jpg");
+        let p3 = guard.0.join("mountain.jpg");
+        write_sample_jpg(&p1, 400, 300)?;
+        write_sample_jpg(&p2, 400, 300)?;
+        write_sample_jpg(&p3, 400, 300)?;
+
+        let doc = build_audit_test_doc(&p1, &p2, &p3)?;
+        let mut sandbox = DraftSandbox::new(doc);
+        let scope = AllowedFolderScope::from_folders([&guard.0]);
+        let settings = AgentRuntimeSettings::default();
+        let mut cache = VisionAuditCache::new();
+
+        let resp_first = AiAgentTurnResponse {
+            text: Some(
+                json!({
+                    "audits": [{
+                        "slide_index": 1,
+                        "visual_summary": "桜",
+                        "subtitle_matches_image": true,
+                        "needs_rotation_deg": 0,
+                        "rotation_confidence": "high"
+                    }]
+                })
+                .to_string(),
+            ),
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model: "mock-vision".to_owned(),
+            finish_reason: Some("stop".to_owned()),
+            usage: None,
+        };
+        let provider = MockAiProvider::with_agent_turns([resp_first.clone(), resp_first]);
+        let mut last_at = None;
+        let mut progress = |_: &str| {};
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: Some(&provider),
+            llm_model_name: Some("mock-vision-v1"),
+            vision_audit_cache: Some(&mut cache),
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_at,
+            cancelled: None,
+            on_progress: &mut progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+
+        // clip_ids で slide 1 のみ選別監査
+        let first = execute_audit_timeline_slides(&json!({ "clip_ids": ["C1"] }), &mut ctx)?;
+        assert_eq!(first["total_slides"], 3);
+        assert_eq!(first["audited_count"], 1);
+        assert_eq!(first["vision_api_called_count"], 1);
+        assert_eq!(first["cache_hit_count"], 0);
+        assert_eq!(first["audits"][0]["cached"], false);
+
+        // 同一条件での 2 回目はキャッシュヒット
+        let second = execute_audit_timeline_slides(&json!({ "clip_ids": ["C1"] }), &mut ctx)?;
+        assert_eq!(second["audited_count"], 1);
+        assert_eq!(second["vision_api_called_count"], 0);
+        assert_eq!(second["cache_hit_count"], 1);
+        assert_eq!(second["audits"][0]["cached"], true);
+
+        // only_changed: true 時はヒット分が除外され audited_count == 0
+        let changed = execute_audit_timeline_slides(
+            &json!({ "clip_ids": ["C1"], "only_changed": true }),
+            &mut ctx,
+        )?;
+        assert_eq!(changed["audited_count"], 0);
+        assert_eq!(changed["cache_hit_count"], 1);
+
+        // force_refresh: true 時はキャッシュを無視して再監査
+        let refreshed = execute_audit_timeline_slides(
+            &json!({ "clip_ids": ["C1"], "force_refresh": true }),
+            &mut ctx,
+        )?;
+        assert_eq!(refreshed["vision_api_called_count"], 1);
+        assert_eq!(refreshed["cache_hit_count"], 0);
+        assert_eq!(refreshed["audits"][0]["cached"], false);
         Ok(())
     }
 }

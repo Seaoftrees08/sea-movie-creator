@@ -24,7 +24,7 @@ use crate::ai::provider::{
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
 use crate::ai::timeline_query::execute_query_timeline_clips;
-use crate::ai::vision_audit::execute_audit_timeline_slides;
+use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
 use crate::timeline::command::EditCommand;
 use crate::timeline::dispatcher::CommandDispatcher;
@@ -169,6 +169,10 @@ pub struct ToolExecutionContext<'a> {
     pub sandbox: &'a mut DraftSandbox,
     /// Vision 解析ツール等が利用する選択中 LLM プロバイダ（任意）。
     pub llm_provider: Option<&'a dyn AiProvider>,
+    /// 現在選択中の LLM モデル名（監査キャッシュキーの分離に使用・任意）。
+    pub llm_model_name: Option<&'a str>,
+    /// セッション単位の Vision 監査キャッシュ（任意）。
+    pub vision_audit_cache: Option<&'a mut VisionAuditCache>,
     /// ランタイム設定（スロットリング・バッチ上限等）。
     pub runtime_settings: &'a AgentRuntimeSettings,
     /// 前回 LLM 呼び出し完了時刻への可変参照（`min_llm_interval_ms` 制御用）。
@@ -437,6 +441,24 @@ impl AgentTool for AuditTimelineSlidesTool {
                         "items": { "type": "integer", "minimum": 1 },
                         "description": "監査する 1-based スライド番号一覧（省略時は全スライド）"
                     },
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "監査対象とする画像クリップ ID 一覧（他フィルタと AND 結合）"
+                    },
+                    "time_range_frames": {
+                        "type": "object",
+                        "properties": { "start": { "type": "integer", "minimum": 0 }, "end": { "type": "integer", "minimum": 1 } },
+                        "required": ["start", "end"],
+                        "description": "半開区間 [start, end) と重なるスライドのみ監査"
+                    },
+                    "subtitle_query": {
+                        "type": "string",
+                        "description": "重複字幕テキストに部分一致するスライドのみ監査"
+                    },
+                    "use_cache": { "type": "boolean", "default": true },
+                    "only_changed": { "type": "boolean", "default": false },
+                    "force_refresh": { "type": "boolean", "default": false },
                     "check_subtitle_mismatch": { "type": "boolean", "default": true },
                     "check_orientation": { "type": "boolean", "default": true },
                     "focus_hint": { "type": "string", "description": "ユーザーが特に気にしている点" }
@@ -1420,6 +1442,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&mock_vision),
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_llm_call_at,
             cancelled: None,
@@ -1575,6 +1599,8 @@ mod tests {
             folder_scope: &scope,
             sandbox: &mut sandbox,
             llm_provider: Some(&mock_err),
+            llm_model_name: None,
+            vision_audit_cache: None,
             runtime_settings: &settings,
             last_llm_call_at: &mut last_at,
             cancelled: None,
