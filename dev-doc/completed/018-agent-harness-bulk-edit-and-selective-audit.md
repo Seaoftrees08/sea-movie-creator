@@ -317,7 +317,7 @@ flowchart TD
 
 ## 7. テスト計画・受け入れ基準
 
-### [019 AI 動画制作](../019-ai-movie-quality.md) との分担
+### [019 AI 動画制作](019-ai-movie-quality.md) との分担
 
 - 018 は検索、一括変更、選別監査、再読込防止の共通機能を提供する。下記 Phase 1〜4 は単独で完了可能。019 の Q0 は既存の 012・016 を対象に先行できる。
 - 019 はシーンから対象クリップ ID を解決し、018 の `query_timeline_clips` → `batch_update_subtitles` / `batch_update_clips` → `post_check` を再利用する。範囲外の変更、必須対象のスキップ、適用直前の条件違反は 019 のホスト側で検出する。

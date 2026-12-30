@@ -19,6 +19,8 @@ use sea_movie_creator::timeline::document::{
 };
 
 #[test]
+// Q9 固定区間保護・倍速元尺超過・重複検出・BGM 位置保持・Q6〜Q9 全 7 ツールスキーマを1シナリオで網羅検証するため許容
+#[allow(clippy::too_many_lines)]
 fn q9_supplemental_video_preserves_fixed_scene_and_rejects_duplicates_and_overflow()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = ProjectDocument::new("q9_doc");

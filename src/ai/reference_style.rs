@@ -257,32 +257,33 @@ fn summarize_palette(frames: &[(f64, &VideoFrameBuffer)]) -> (Vec<RgbaColor>, St
     for (_, buf) in frames {
         let step_x = (buf.width as usize / 16).max(1);
         let step_y = (buf.height as usize / 16).max(1);
-        let mut y = 0_usize;
-        while y < buf.height as usize {
-            let mut x = 0_usize;
-            while x < buf.width as usize {
-                let idx = (y * buf.width as usize + x) * 4;
+        let mut row = 0_usize;
+        while row < buf.height as usize {
+            let mut col = 0_usize;
+            while col < buf.width as usize {
+                let idx = (row * buf.width as usize + col) * 4;
                 if idx + 2 < buf.data.len() {
-                    let b = buf.data[idx];
-                    let g = buf.data[idx + 1];
-                    let r = buf.data[idx + 2];
-                    let key = (r / 32 * 32, g / 32 * 32, b / 32 * 32);
+                    let blue = buf.data[idx];
+                    let green = buf.data[idx + 1];
+                    let red = buf.data[idx + 2];
+                    let key = (red / 32 * 32, green / 32 * 32, blue / 32 * 32);
                     *buckets.entry(key).or_insert(0) += 1;
-                    r_sum += f64::from(r);
-                    b_sum += f64::from(b);
-                    luma_sum +=
-                        (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b))
-                            / 255.0;
+                    r_sum += f64::from(red);
+                    b_sum += f64::from(blue);
+                    luma_sum += (0.2126 * f64::from(red)
+                        + 0.7152 * f64::from(green)
+                        + 0.0722 * f64::from(blue))
+                        / 255.0;
                     count += 1;
                 }
-                x += step_x;
+                col += step_x;
             }
-            y += step_y;
+            row += step_y;
         }
     }
 
     let mut ranked: Vec<((u8, u8, u8), usize)> = buckets.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
     let dominant_palette = ranked
         .into_iter()
         .take(4)
@@ -507,8 +508,7 @@ pub fn resolve_effective_style_preferences(
             && seconds_per_slide.is_some_and(|cur| cur + 1e-6 < min_sec)
         {
             overridden_by_brief.push(format!(
-                "seconds_per_slide adjusted from {:?} to >= {min_sec:.2}s by CreativeBrief",
-                seconds_per_slide
+                "seconds_per_slide adjusted from {seconds_per_slide:?} to >= {min_sec:.2}s by CreativeBrief"
             ));
             seconds_per_slide = Some(min_sec);
         }

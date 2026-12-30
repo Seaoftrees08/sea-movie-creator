@@ -190,6 +190,10 @@ sea-movie-creator mcp --project path/to/project.smc.json
   - `compile_story_plan`（`DraftMutation`）: 絵コンテ (`StoryPlan`) を有理数 FPS で決定論尺配分し、全体または指定シーン (`target_scene_ids`) のみを `DraftSandbox` へコンパイル（`expected_draft_revision`・`operation_id` 冪等制御・ロック保護対応）。
   - `get_style_preset`（`ReadOnly`） / `apply_scene_layout`（`DraftMutation`）: 同梱 6 スタイルパック（012 互換 3 種＋Q4 追加 3 種）の照会と、全画面／左右分割／余白額縁／複数写真グリッド＋実フォント計測字幕フィット配置。
   - `check_draft_quality`（`ReadOnly`） / `render_draft_contact_sheet`（`ReadOnly`）: 字幕重なり・安全領域はみ出し・フォント・読み速度・仮字幕・短尺・空白・音割れリスク・確定要件違反の定量検査、および CPU ソフトウェア合成フォールバックを用いた代表フレームのコンタクトシート PNG 生成。
+  - `analyze_image_composition` / `find_similar_assets`（`ReadOnly`）: 画像構図・余白・保護領域候補・推奨ズーム中心・64bit dHash 類似グルーピング（必須素材保護・個別未解析記録）。
+  - `analyze_audio_beats`（`ReadOnly`） / `align_cuts_to_beats`（`DraftMutation`） / `apply_audio_ducking`（`DraftMutation`）: 音声ビート・BPM・音量解析、固定区間保護の許容幅内カット吸着、発話区間フェード付き BGM 自動ダッキング。
+  - `analyze_reference_video`（`ReadOnly`）: 参考動画のカット長分布・代表配色・テンポ集計特徴のみを抽出（明示条件が優先）。
+  - `detect_video_scenes`（`ReadOnly`）: 動画アセットの指定範囲からシーン境界候補・代表コマ時刻・動きエネルギーを検出。
 
 ### 2.5 テスト用フィクスチャ
 

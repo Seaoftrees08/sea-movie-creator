@@ -3,7 +3,7 @@
 - **ステータス**: Draft
 - **作成日**: 2026-11-18
 - **更新日**: 2026-12-30
-- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../completed/018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../019-ai-movie-quality.md)
+- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../completed/018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../completed/019-ai-movie-quality.md)
 
 ## 実装状況
 
@@ -23,7 +23,7 @@
 
 ## 次の開発順
 
-AI は意図の解釈、物語、文案、演出の選択と批評を担う。Rust 本体が計算・変更・検査をツールとして提供し、必須検査は AI が呼び忘れても適用前に必ず実行する。詳細と受け入れ条件は [019](../019-ai-movie-quality.md) を正本とする。
+AI は意図の解釈、物語、文案、演出の選択と批評を担う。Rust 本体が計算・変更・検査をツールとして提供し、必須検査は AI が呼び忘れても適用前に必ず実行する。詳細と受け入れ条件は [019](../completed/019-ai-movie-quality.md) を正本とする。
 
 | 順序 | 状態 | 成果 | 前提 |
 |---|---|---|---|
@@ -33,10 +33,10 @@ AI は意図の解釈、物語、文案、演出の選択と批評を担う。Ru
 | Q3 | **Done** | 章構成、絵コンテ、シーン単位の再生成（対話型絵コンテ UI カード編集は後続拡張） | [絵コンテ](../../src/ai/story_plan.rs)・[テスト](../../tests/phase_agent_director/q3_storyboard.rs) |
 | Q4 | **Done** | スタイルパック（既存 3＋新規 3）、複数写真レイアウト、字幕の実フォント計測フィット配置 | [スタイルパック](../../src/ai/style_pack.rs)・[テスト](../../tests/phase_agent_director/q4_design.rs) |
 | Q5 | **Done** | CPU 合成フォールバック、合成後定量検査、コンタクトシート描画、最大 2 周限定範囲自己修正ループ | [品質レビュー](../../src/ai/quality_review.rs)・[テスト](../../tests/phase_agent_director/q5_review.rs) |
-| Q6 | Planned | 重複候補、主被写体・余白・画質に基づく構図調整 | Q4・Q5 |
-| Q7 | Planned | ビート同期、音量調整、会話時のダッキング | Q3・Q5。合成音声との接続のみ P1 依存 |
-| Q8 | Planned | 参考動画の特徴抽出、好みの保存と取り消し | Q2・Q4・Q5 |
-| Q9 | Planned | 動画素材の区間選択、台本に沿った補足映像 | Q3・Q5・Q6。自動文字起こし利用時のみ P4-A 依存 |
+| Q6 | **Done** | 重複候補（必須素材保護）、主被写体・余白・画質に基づく構図調整・見切れ検査 | [素材解析](../../src/ai/asset_analysis.rs)・[テスト](../../tests/phase_agent_director/q6_assets.rs) |
+| Q7 | **Done** | ビート・BPM 解析、固定区間保護の許容幅内カット吸着、会話区間 BGM 自動ダッキング | [音声同期](../../src/ai/audio_sync.rs)・[テスト](../../tests/phase_agent_director/q7_audio_sync.rs) |
+| Q8 | **Done** | 参考動画の集計特徴抽出、スコープ付き嗜好管理（明示条件優先・作品外非漏出・削除） | [参考・嗜好](../../src/ai/reference_style.rs)・[テスト](../../tests/phase_agent_director/q8_reference_style.rs) |
+| Q9 | **Done** | 動画シーン境界検出、再生速度考慮の元尺検証・重複防止・固定区間保持の補足映像配置 | [動画区間](../../src/ai/video_scenes.rs)・[テスト](../../tests/phase_agent_director/q9_video_scenes.rs) |
 
 最初の到達点は Q5。写真・字幕・BGM の同じ課題で、指示違反数と人手の修正時間を従来版と比較する。下記の候補は既存の着想を保持したもの。Q4 に全シェーダの実装を要求しない。演出は 012 の能力公開・ツール登録・編集スキーマ・AI 向け説明を揃えて段階的に公開する。
 

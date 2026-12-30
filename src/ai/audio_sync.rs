@@ -587,6 +587,8 @@ pub fn plan_cut_alignment_to_beats(
 /// # Errors
 ///
 /// BGM クリップ未存在・非音声クリップ・負の減衰量時にエラーを返す。
+// 発話区間のクランプ・統合・フェード付き GainDb キーフレーム生成を1関数で完結させるため許容
+#[allow(clippy::too_many_lines)]
 pub fn build_audio_ducking_command(
     doc: &ProjectDocument,
     args: &ApplyAudioDuckingArgs,

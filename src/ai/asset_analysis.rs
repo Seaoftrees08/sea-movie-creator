@@ -174,28 +174,34 @@ pub struct FindSimilarAssetsArgs {
     pub max_hamming_distance: u32,
 }
 
-fn pixel_luma(buf: &VideoFrameBuffer, x: usize, y: usize) -> f64 {
-    let w = buf.width as usize;
-    let idx = (y * w + x) * 4;
+fn pixel_luma(buf: &VideoFrameBuffer, px: usize, py: usize) -> f64 {
+    let width = buf.width as usize;
+    let idx = (py * width + px) * 4;
     if idx + 2 >= buf.data.len() {
         return 0.0;
     }
-    let b = f64::from(buf.data[idx]);
-    let g = f64::from(buf.data[idx + 1]);
-    let r = f64::from(buf.data[idx + 2]);
-    (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    let blue = f64::from(buf.data[idx]);
+    let green = f64::from(buf.data[idx + 1]);
+    let red = f64::from(buf.data[idx + 2]);
+    (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.0
 }
 
-fn pixel_skin_weight(buf: &VideoFrameBuffer, x: usize, y: usize) -> f64 {
-    let w = buf.width as usize;
-    let idx = (y * w + x) * 4;
+fn pixel_skin_weight(buf: &VideoFrameBuffer, px: usize, py: usize) -> f64 {
+    let width = buf.width as usize;
+    let idx = (py * width + px) * 4;
     if idx + 2 >= buf.data.len() {
         return 0.0;
     }
-    let b = buf.data[idx];
-    let g = buf.data[idx + 1];
-    let r = buf.data[idx + 2];
-    if r > 95 && g > 40 && b > 20 && r > g && r > b && r.saturating_sub(g) > 12 {
+    let blue = buf.data[idx];
+    let green = buf.data[idx + 1];
+    let red = buf.data[idx + 2];
+    if red > 95
+        && green > 40
+        && blue > 20
+        && red > green
+        && red > blue
+        && red.saturating_sub(green) > 12
+    {
         0.5
     } else {
         0.0
@@ -240,7 +246,7 @@ pub fn analyze_image_buffer(
             } else {
                 0.0
             };
-            let grad = (gx + gy) * 0.5;
+            let grad = f64::midpoint(gx, gy);
             let energy = grad + pixel_skin_weight(buf, x, y);
 
             let cell_x = (x * GRID_DIM / (buf.width as usize).max(1)).min(GRID_DIM - 1);
@@ -312,10 +318,10 @@ pub fn analyze_image_buffer(
 
     if confidence >= confidence_threshold.clamp(0.0, 1.0) && max_cell > 0.0 {
         let hot_threshold = max_cell * 0.55;
-        let mut min_cx = GRID_DIM;
-        let mut min_cy = GRID_DIM;
-        let mut max_cx = 0_usize;
-        let mut max_cy = 0_usize;
+        let mut cell_left = GRID_DIM;
+        let mut cell_top = GRID_DIM;
+        let mut cell_right = 0_usize;
+        let mut cell_bottom = 0_usize;
         let mut weighted_x = 0.0_f64;
         let mut weighted_y = 0.0_f64;
         let mut weight_sum = 0.0_f64;
@@ -324,10 +330,10 @@ pub fn analyze_image_buffer(
             for cx in 0..GRID_DIM {
                 let e = cell_energy[cy * GRID_DIM + cx];
                 if e >= hot_threshold {
-                    min_cx = min_cx.min(cx);
-                    min_cy = min_cy.min(cy);
-                    max_cx = max_cx.max(cx);
-                    max_cy = max_cy.max(cy);
+                    cell_left = cell_left.min(cx);
+                    cell_top = cell_top.min(cy);
+                    cell_right = cell_right.max(cx);
+                    cell_bottom = cell_bottom.max(cy);
                     weighted_x += (cx as f64 + 0.5) / GRID_DIM as f64 * e;
                     weighted_y += (cy as f64 + 0.5) / GRID_DIM as f64 * e;
                     weight_sum += e;
@@ -335,11 +341,11 @@ pub fn analyze_image_buffer(
             }
         }
 
-        if weight_sum > 0.0 && min_cx <= max_cx && min_cy <= max_cy {
-            let rx = min_cx as f64 / GRID_DIM as f64;
-            let ry = min_cy as f64 / GRID_DIM as f64;
-            let rw = (max_cx - min_cx + 1) as f64 / GRID_DIM as f64;
-            let rh = (max_cy - min_cy + 1) as f64 / GRID_DIM as f64;
+        if weight_sum > 0.0 && cell_left <= cell_right && cell_top <= cell_bottom {
+            let rx = cell_left as f64 / GRID_DIM as f64;
+            let ry = cell_top as f64 / GRID_DIM as f64;
+            let rw = (cell_right - cell_left + 1) as f64 / GRID_DIM as f64;
+            let rh = (cell_bottom - cell_top + 1) as f64 / GRID_DIM as f64;
             protected_regions.push(NormalizedRect {
                 x: rx,
                 y: ry,
@@ -372,6 +378,8 @@ pub fn analyze_image_buffer(
 
 /// 始点・中間点・終点のモーション評価で保護領域が画面外へ見切れないか検査する。
 #[must_use]
+// 元画像・キャンバス寸法・視覚変換・尺・保護領域を一括で受け取り3点評価するため許容
+#[allow(clippy::too_many_arguments)]
 pub fn check_subject_visibility_across_motion(
     img_w: u32,
     img_h: u32,
@@ -389,10 +397,8 @@ pub fn check_subject_visibility_across_motion(
         };
     }
 
-    let half_iw = f64::from(img_w.max(1)) * 0.5;
-    let half_ih = f64::from(img_h.max(1)) * 0.5;
-    let half_cw = f64::from(canvas_w.max(1)) * 0.5;
-    let half_ch = f64::from(canvas_h.max(1)) * 0.5;
+    let half_canvas_w = f64::from(canvas_w.max(1)) * 0.5;
+    let half_canvas_h = f64::from(canvas_h.max(1)) * 0.5;
 
     let sample_frames = [
         0_u64,
@@ -425,14 +431,13 @@ pub fn check_subject_visibility_across_motion(
             let y0 = (rect.y - 0.5) * f64::from(img_h.max(1));
             let x1 = ((rect.x + rect.width) - 0.5) * f64::from(img_w.max(1));
             let y1 = ((rect.y + rect.height) - 0.5) * f64::from(img_h.max(1));
-            let _ = (half_iw, half_ih);
 
             for (lx, ly) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
                 let (px, py) = eval.matrix.transform_point(lx, ly);
-                if px < -half_cw - 0.5
-                    || px > half_cw + 0.5
-                    || py < -half_ch - 0.5
-                    || py > half_ch + 0.5
+                if px < -half_canvas_w - 0.5
+                    || px > half_canvas_w + 0.5
+                    || py < -half_canvas_h - 0.5
+                    || py > half_canvas_h + 0.5
                 {
                     frame_clipped = true;
                     break;
@@ -766,10 +771,12 @@ mod tests {
         let b = make_edge_subject_buffer(160, 90);
         assert_eq!((compute_dhash64(&a) ^ compute_dhash64(&b)).count_ones(), 0);
 
-        let mut vis = VisualProperties::default();
-        vis.scale_x = AnimatedParameter::constant(2.0);
-        vis.scale_y = AnimatedParameter::constant(2.0);
-        vis.x = AnimatedParameter::constant(150.0);
+        let vis = VisualProperties {
+            scale_x: AnimatedParameter::constant(2.0),
+            scale_y: AnimatedParameter::constant(2.0),
+            x: AnimatedParameter::constant(150.0),
+            ..VisualProperties::default()
+        };
         let clip_check = check_subject_visibility_across_motion(
             160,
             90,
