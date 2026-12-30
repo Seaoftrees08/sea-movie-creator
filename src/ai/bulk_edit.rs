@@ -1293,8 +1293,10 @@ mod tests {
             status: AssetStatus::Available,
         });
         let mut layer = Layer::new(LayerId::new("l1").map_err(|e| e.to_string())?, "Main");
-        let mut vis = VisualProperties::default();
-        vis.rotation_deg = AnimatedParameter::Constant { value: 150.0 };
+        let vis = VisualProperties {
+            rotation_deg: AnimatedParameter::Constant { value: 150.0 },
+            ..VisualProperties::default()
+        };
         layer.clips.push(Clip {
             id: ClipId::new("c_img").map_err(|e| e.to_string())?,
             name: "Photo".to_owned(),

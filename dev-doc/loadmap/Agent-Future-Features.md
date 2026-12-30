@@ -3,7 +3,7 @@
 - **ステータス**: Draft
 - **作成日**: 2026-11-18
 - **更新日**: 2026-12-30
-- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../019-ai-movie-quality.md)
+- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../completed/018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../019-ai-movie-quality.md)
 
 ## 実装状況
 
@@ -17,7 +17,7 @@
 | [015](../completed/015-ai-activity-ui-and-early-ask.md) | **Done** | 処理状況と質問カードの表示 | [ホスト](../../src/ai/agent_host.rs)・[対話テスト](../../src/ui/ai_chat_panel.rs) |
 | [016](../completed/016-ai-vision-audit-exif-and-token-compression.md) | **Done** | EXIF 補正、画像入力、元写真と字幕の対応・向きの監査 | [監査とテスト](../../src/ai/vision_audit.rs) |
 | [017](../completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md) | **Done** | 再生位置追随、プレビュー境界、設定 JSON 表示 | [追随テスト](../../src/ui/app_controller.rs)・[設定表示](../../src/ui/ai_settings_modal/json_view.rs) |
-| 018 | Draft | 軽量検索、一括変更、監査の選別・キャッシュ、既読フォルダ保護が残る | [登録ツール](../../src/ai/toolbox.rs)・[追加指示経路](../../plugins_src/sea-agent-director/src/director.rs) |
+| [018](../completed/018-agent-harness-bulk-edit-and-selective-audit.md) | **Done** | 軽量クエリ、決定論バルク編集、選別＆キャッシュ監査、案 A フォルダ解除・既読保護、ステップ上限連動 | [クエリ](../../src/ai/timeline_query.rs)・[バルク](../../src/ai/bulk_edit.rs)・[結合テスト](../../tests/phase_agent_director/p018_harness.rs) |
 
 016 の画像一覧は素材の監査用。字幕を合成した下書き映像の検査は Q5 で追加する。012 の既存 3 スタイルと 5 モーションは Q4 の互換対象。
 
@@ -27,9 +27,9 @@ AI は意図の解釈、物語、文案、演出の選択と批評を担う。Ru
 
 | 順序 | 状態 | 成果 | 前提 |
 |---|---|---|---|
-| Q0 | Planned | 既存結果の記録、指示逸脱と仮字幕の回帰ケース | 012・016。018 と独立して開始可能 |
-| Q1 | Planned | 制作要件の確定、固定尺・禁止素材・無音・手動編集の保護 | Q0。追加編集の一括処理は 018 を利用 |
-| Q2 | Planned | 出典・例外付き制作知識、用途別の検索 | Q1 |
+| Q0 | **Done** | 既存結果の記録、指示逸脱と仮字幕の回帰ケース | [基準測定](../../src/ai/quality_baseline.rs)・[テスト](../../tests/phase_agent_director/q0_baseline.rs) |
+| Q1 | **Done** | 制作要件の確定、固定尺・禁止素材・無音・手動編集の保護・ホスト強制ゲート | [制作要件](../../src/ai/creative_brief.rs)・[テスト](../../tests/phase_agent_director/q1_requirements.rs) |
+| Q2 | **Done** | 出典・例外付き制作知識、用途別のオフライン検索・競合除外 | [制作知識](../../src/ai/editing_knowledge.rs)・[テスト](../../tests/phase_agent_director/q2_knowledge.rs) |
 | Q3 | Planned | 章構成、絵コンテ、シーン単位の再生成 | Q1・Q2 |
 | Q4 | Planned | スタイルパック、複数写真、字幕の実測配置 | Q3 |
 | Q5 | Planned | 合成後の検査・批評・部分修正と再検査 | Q4・018 |

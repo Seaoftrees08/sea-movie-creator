@@ -43,6 +43,8 @@ fn main() {
     }
 }
 
+// ホストからの全メッセージ種別を1箇所でディスパッチするため許容
+#[allow(clippy::too_many_lines)]
 fn dispatch_host_message(
     transport: &mut AgentTransport<'_>,
     session: &mut Option<DirectorSession>,

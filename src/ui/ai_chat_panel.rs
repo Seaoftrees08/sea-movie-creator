@@ -5416,8 +5416,8 @@ mod tests {
             empty_plan(),
             serde_json::json!({}),
         );
-        assert!(controller.ai_chat.attached_folders.is_empty());
-        assert!(controller.ai_chat.pending_turn_sent_folders.is_empty());
+        assert_eq!(controller.ai_chat.attached_folders.len(), 0);
+        assert_eq!(controller.ai_chat.pending_turn_sent_folders.len(), 0);
 
         // 2) ユーザーが送信後にフォルダを手動変更していた場合は保持
         controller.ai_chat.attached_folders = vec![f2.clone()];
@@ -5428,13 +5428,13 @@ mod tests {
             serde_json::json!({}),
         );
         assert_eq!(controller.ai_chat.attached_folders, vec![f2]);
-        assert!(controller.ai_chat.pending_turn_sent_folders.is_empty());
+        assert_eq!(controller.ai_chat.pending_turn_sent_folders.len(), 0);
 
         // 3) エラー時は再試行できるよう attached_folders を保持
         controller.ai_chat.attached_folders = vec![f1.clone()];
         controller.ai_chat.pending_turn_sent_folders = vec![f1.clone()];
         let _ = controller.handle_agent_error_event("rate_limited", "429", true);
         assert_eq!(controller.ai_chat.attached_folders, vec![f1]);
-        assert!(controller.ai_chat.pending_turn_sent_folders.is_empty());
+        assert_eq!(controller.ai_chat.pending_turn_sent_folders.len(), 0);
     }
 }

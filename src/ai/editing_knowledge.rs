@@ -445,8 +445,8 @@ mod tests {
         );
         assert_eq!(ad.entries.len(), 1);
         assert_eq!(ad.entries[0].id, "vertical_ad_creative_codes_v1");
-        assert!(!ad.entries[0].source_url.is_empty());
-        assert!(!ad.entries[0].exceptions.is_empty());
+        assert_ne!(ad.entries[0].source_url, "");
+        assert_ne!(ad.entries[0].exceptions.len(), 0);
     }
 
     #[test]

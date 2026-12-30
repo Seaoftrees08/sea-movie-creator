@@ -1012,7 +1012,7 @@ mod tests {
         assert!(!report.valid);
         assert_eq!(report.shortage_seconds, Some(220.0));
         assert_eq!(report.shortage_frames, Some(6600));
-        assert!(!report.clarification_candidates.is_empty());
+        assert_ne!(report.clarification_candidates.len(), 0);
     }
 
     #[test]
