@@ -1,0 +1,263 @@
+//! 019 Q3 結合テスト: `compile_story_plan`・冪等操作 ID・リビジョン検査・部分再生成。
+
+use std::time::Instant;
+
+use sea_movie_creator::ai::blueprint::KenBurnsMotion;
+use sea_movie_creator::ai::creative_brief::{
+    AssetConstraint, AssetRule, ConstraintEvidence, ConstraintPriority, CreativeBrief,
+};
+use sea_movie_creator::ai::media_inspector::AllowedFolderScope;
+use sea_movie_creator::ai::provider::AgentRuntimeSettings;
+use sea_movie_creator::ai::story_plan::{StoryChapter, StoryPlan, StoryScene};
+use sea_movie_creator::ai::toolbox::{DraftSandbox, HostToolRegistry, ToolExecutionContext};
+use sea_movie_creator::core::time::FrameRate;
+use sea_movie_creator::timeline::document::{ClipKind, ProjectDocument};
+use serde_json::json;
+
+use super::{TempDirGuard, write_test_png};
+
+#[test]
+fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("q3_storyboard")?;
+    let p1 = dir.0.join("photo_1.png");
+    let p2 = dir.0.join("photo_2.png");
+    let p3 = dir.0.join("photo_ng.png");
+    write_test_png(&p1, 1280, 720)?;
+    write_test_png(&p2, 1280, 720)?;
+    write_test_png(&p3, 1280, 720)?;
+
+    let scope = AllowedFolderScope::from_folders(vec![dir.0.clone()]);
+    let mut doc = ProjectDocument::new("q3_doc");
+    doc.fps = FrameRate::new(30, 1)?;
+    let mut sandbox = DraftSandbox::new(doc);
+    let registry = HostToolRegistry::with_builtin_tools();
+    let settings = AgentRuntimeSettings::default();
+    let mut last_llm: Option<Instant> = None;
+    let mut on_progress = |_s: &str| {};
+
+    let plan = StoryPlan {
+        version: 1,
+        project_name: Some("Q3 Movie".to_owned()),
+        target_duration_seconds: 20.0,
+        transition_overlap_seconds: 0.5,
+        style_id: "wedding_warm".to_owned(),
+        font_family: Some("serif".to_owned()),
+        chapters: vec![StoryChapter {
+            chapter_id: "ch1".to_owned(),
+            title: "本編".to_owned(),
+            purpose: "main".to_owned(),
+            locked: false,
+            scenes: vec![
+                StoryScene {
+                    scene_id: "sc_1".to_owned(),
+                    purpose: "opening".to_owned(),
+                    asset_paths_or_ids: vec![p1.display().to_string()],
+                    subtitle: Some("はじまりの一枚".to_owned()),
+                    subtitle_locked: true,
+                    asset_locked: false,
+                    fixed_duration_seconds: None,
+                    min_duration_seconds: Some(3.0),
+                    max_duration_seconds: None,
+                    weight: 1.0,
+                    motion: KenBurnsMotion::ZoomIn,
+                    forbid_transition_intrusion: false,
+                    style_id: None,
+                    layout_id: None,
+                },
+                StoryScene {
+                    scene_id: "sc_2".to_owned(),
+                    purpose: "ending".to_owned(),
+                    asset_paths_or_ids: vec![p2.display().to_string()],
+                    subtitle: Some("最後の集合写真".to_owned()),
+                    subtitle_locked: false,
+                    asset_locked: false,
+                    fixed_duration_seconds: Some(10.0),
+                    min_duration_seconds: None,
+                    max_duration_seconds: None,
+                    weight: 1.0,
+                    motion: KenBurnsMotion::Static,
+                    forbid_transition_intrusion: true,
+                    style_id: None,
+                    layout_id: None,
+                },
+            ],
+        }],
+        bgm: None,
+    };
+
+    let args = json!({
+        "plan": plan,
+        "expected_draft_revision": 0,
+        "operation_id": "op_full_1"
+    });
+
+    let first_resp = {
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_llm,
+            cancelled: None,
+            on_progress: &mut on_progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        registry.execute("compile_story_plan", &args, &mut ctx)?
+    };
+    assert_eq!(first_resp["total_frames"].as_u64(), Some(600));
+    assert_eq!(sandbox.draft_revision(), 1);
+    let rev_after_first = sandbox.draft_revision();
+
+    // 同一 operation_id + 同一引数の再送は二重適用しない
+    let replay_resp = {
+        let mut args_replay = args.clone();
+        args_replay["expected_draft_revision"] = json!(rev_after_first);
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_llm,
+            cancelled: None,
+            on_progress: &mut on_progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        let err = registry.execute("compile_story_plan", &args_replay, &mut ctx);
+        assert!(err.is_err());
+
+        let mut ctx2 = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_llm,
+            cancelled: None,
+            on_progress: &mut on_progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        registry.execute(
+            "compile_story_plan",
+            &json!({
+                "plan": plan,
+                "expected_draft_revision": 99
+            }),
+            &mut ctx2,
+        )
+    };
+    assert!(replay_resp.is_err());
+
+    // sc_2 の字幕のみ更新すると sc_1 には一切差分が出ない
+    let sc1_sub_before = sandbox
+        .draft_document()
+        .layers
+        .iter()
+        .flat_map(|l| l.clips.iter())
+        .find(|c| c.id.as_str() == "c_sp_sc_1_sub")
+        .cloned()
+        .ok_or("missing sc_1 subtitle")?;
+
+    let mut updated_plan = plan.clone();
+    updated_plan.chapters[0].scenes[1].subtitle = Some("ご列席ありがとうございました".to_owned());
+    let partial_resp = {
+        let current_rev = sandbox.draft_revision();
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_llm,
+            cancelled: None,
+            on_progress: &mut on_progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        registry.execute(
+            "compile_story_plan",
+            &json!({
+                "plan": updated_plan,
+                "target_scene_ids": ["sc_2"],
+                "expected_draft_revision": current_rev,
+                "operation_id": "op_partial_sc2"
+            }),
+            &mut ctx,
+        )?
+    };
+    assert_eq!(partial_resp["applied_to_draft"].as_bool(), Some(true));
+
+    let sc1_sub_after = sandbox
+        .draft_document()
+        .layers
+        .iter()
+        .flat_map(|l| l.clips.iter())
+        .find(|c| c.id.as_str() == "c_sp_sc_1_sub")
+        .cloned()
+        .ok_or("missing sc_1 subtitle after partial regen")?;
+    assert_eq!(sc1_sub_before, sc1_sub_after);
+
+    let sc2_sub = sandbox
+        .draft_document()
+        .layers
+        .iter()
+        .flat_map(|l| l.clips.iter())
+        .find(|c| c.id.as_str() == "c_sp_sc_2_sub")
+        .ok_or("missing sc_2 subtitle after partial regen")?;
+    let ClipKind::Subtitle(sub) = &sc2_sub.kind else {
+        return Err("expected subtitle clip".into());
+    };
+    assert_eq!(sub.text, "ご列席ありがとうございました");
+
+    // 禁止素材を参照した計画は confirmed_brief により拒否される
+    let brief = CreativeBrief {
+        asset_constraints: vec![AssetConstraint {
+            asset_key: "photo_ng".to_owned(),
+            rule: AssetRule::Forbidden,
+            priority: ConstraintPriority::Required,
+            evidence: ConstraintEvidence::default(),
+        }],
+        ..CreativeBrief::default()
+    };
+    let mut ng_plan = plan;
+    ng_plan.chapters[0].scenes[0].asset_paths_or_ids = vec![p3.display().to_string()];
+    let mut ctx_ng = ToolExecutionContext {
+        folder_scope: &scope,
+        sandbox: &mut sandbox,
+        llm_provider: None,
+        llm_model_name: None,
+        vision_audit_cache: None,
+        confirmed_brief: Some(&brief),
+        runtime_settings: &settings,
+        last_llm_call_at: &mut last_llm,
+        cancelled: None,
+        on_progress: &mut on_progress,
+        on_usage: None,
+        extra_extensions: Vec::new(),
+        project_dir: None,
+    };
+    let ng_res = registry.execute(
+        "compile_story_plan",
+        &json!({ "plan": ng_plan }),
+        &mut ctx_ng,
+    );
+    assert!(ng_res.is_err());
+    Ok(())
+}

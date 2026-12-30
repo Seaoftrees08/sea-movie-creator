@@ -1,5 +1,6 @@
 //! 動的自己記述ツールレジストリ (`HostToolRegistry`) および軽量 `DraftSandbox` 実行環境。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -27,6 +28,7 @@ use crate::ai::provider::{
     AgentRuntimeSettings, AiAgentTurnRequest, AiContentPart, AiError, AiProvider, AiTokenUsage,
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
+use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
 use crate::ai::timeline_query::execute_query_timeline_clips;
 use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
@@ -84,6 +86,9 @@ pub struct DraftSandbox {
     draft_doc: ProjectDocument,
     dispatcher: CommandDispatcher,
     accumulated_commands: Vec<EditCommand>,
+    draft_revision: u64,
+    applied_operations: HashMap<String, (String, Value)>,
+    scene_clip_map: HashMap<String, Vec<String>>,
 }
 
 impl DraftSandbox {
@@ -96,6 +101,9 @@ impl DraftSandbox {
             draft_doc,
             dispatcher: CommandDispatcher::new(),
             accumulated_commands: Vec::new(),
+            draft_revision: 0,
+            applied_operations: HashMap::new(),
+            scene_clip_map: HashMap::new(),
         }
     }
 
@@ -111,11 +119,89 @@ impl DraftSandbox {
         &self.draft_doc
     }
 
+    /// 現在のドラフトリビジョン番号を返す。
+    #[must_use]
+    pub const fn draft_revision(&self) -> u64 {
+        self.draft_revision
+    }
+
+    /// 期待するドラフトリビジョン番号と一致するかを検証する。
+    ///
+    /// # Errors
+    ///
+    /// 指定された期待版と現在の版が異なる場合にエラーを返す。
+    pub fn check_expected_revision(&self, expected: Option<u64>) -> Result<(), String> {
+        if let Some(exp) = expected
+            && exp != self.draft_revision
+        {
+            return Err(format!(
+                "stale draft_revision: expected {exp}, actual {}",
+                self.draft_revision
+            ));
+        }
+        Ok(())
+    }
+
+    /// 冪等操作 ID の重複・引数衝突を確認する。
+    ///
+    /// 同一 ID かつ同一引数なら前回結果 `Ok(Some(...))` を返し、
+    /// 同一 ID で異なる引数ならエラーを返します。
+    ///
+    /// # Errors
+    ///
+    /// 同じ `operation_id` で異なる引数が送られた場合にエラーを返す。
+    pub fn check_or_replay_operation(
+        &self,
+        op_id: Option<&str>,
+        args_fingerprint: &str,
+    ) -> Result<Option<Value>, String> {
+        let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some((prev_fp, prev_result)) = self.applied_operations.get(id) else {
+            return Ok(None);
+        };
+        if prev_fp == args_fingerprint {
+            Ok(Some(prev_result.clone()))
+        } else {
+            Err(format!(
+                "operation_id `{id}` was already used with different arguments"
+            ))
+        }
+    }
+
+    /// 冪等操作 ID と実行結果を記録する。
+    pub fn record_operation(
+        &mut self,
+        op_id: Option<&str>,
+        args_fingerprint: String,
+        result: Value,
+    ) {
+        if let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.applied_operations
+                .insert(id.to_owned(), (args_fingerprint, result));
+        }
+    }
+
+    /// 現在のドラフトにおけるシーン ID からクリップ ID 一覧への対応表を返す。
+    #[must_use]
+    pub const fn scene_clip_map(&self) -> &HashMap<String, Vec<String>> {
+        &self.scene_clip_map
+    }
+
+    /// シーン ID からクリップ ID 一覧への対応表を更新する。
+    pub fn set_scene_clip_map(&mut self, map: HashMap<String, Vec<String>>) {
+        self.scene_clip_map = map;
+    }
+
     /// ドラフト状態を現在のライブドキュメント状態へリセットし、蓄積コマンドも破棄する。
     pub fn reset(&mut self) {
         self.draft_doc = self.base_doc.clone();
         self.dispatcher.clear_history();
         self.accumulated_commands.clear();
+        self.draft_revision = 0;
+        self.applied_operations.clear();
+        self.scene_clip_map.clear();
     }
 
     /// 外部でライブドキュメントが更新された場合（承認適用後など）に新しい基点へ同期リセットする。
@@ -124,6 +210,9 @@ impl DraftSandbox {
         self.draft_doc = live_doc;
         self.dispatcher.clear_history();
         self.accumulated_commands.clear();
+        self.draft_revision = 0;
+        self.applied_operations.clear();
+        self.scene_clip_map.clear();
     }
 
     /// 編集コマンドをドラフトへ適用し、整合性が取れた場合のみ蓄積リストへ記録する。
@@ -136,6 +225,25 @@ impl DraftSandbox {
             .dispatch(&mut self.draft_doc, &cmd)
             .map_err(|e| e.to_string())?;
         flatten_append_commands(&mut self.accumulated_commands, cmd);
+        self.draft_revision = self.draft_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// 失敗時にドラフト文書・蓄積コマンド・リビジョンを操作前へ完全復元してコマンドを適用する。
+    ///
+    /// # Errors
+    ///
+    /// 検証・実行エラー時は操作前のスナップショットへ戻したうえでエラーを返す。
+    pub fn apply_command_atomic(&mut self, cmd: EditCommand) -> Result<(), String> {
+        let prev_doc = self.draft_doc.clone();
+        let prev_cmds = self.accumulated_commands.clone();
+        let prev_rev = self.draft_revision;
+        if let Err(err) = self.apply_command(cmd) {
+            self.draft_doc = prev_doc;
+            self.accumulated_commands = prev_cmds;
+            self.draft_revision = prev_rev;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -283,6 +391,7 @@ impl HostToolRegistry {
         reg.register(Box::new(ValidateCreativeBriefTool));
         reg.register(Box::new(VerifyUserRequirementsTool));
         reg.register(Box::new(SearchEditingKnowledgeTool));
+        reg.register(Box::new(CompileStoryPlanTool));
         reg
     }
 
@@ -1499,6 +1608,32 @@ impl AgentTool for SearchEditingKnowledgeTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_search_editing_knowledge(args, ctx)
+    }
+}
+
+struct CompileStoryPlanTool;
+
+impl AgentTool for CompileStoryPlanTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(CompileStoryPlanArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "compile_story_plan".to_owned(),
+            category: "storyboard".to_owned(),
+            description: "絵コンテ (StoryPlan) を有理数 FPS で決定論尺配分し、全体または指定シーン (`target_scene_ids`) のみを DraftSandbox へコンパイルします。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_compile_story_plan(args, ctx)
     }
 }
 

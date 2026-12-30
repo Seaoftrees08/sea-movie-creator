@@ -16,6 +16,7 @@ pub mod providers;
 pub mod quality_baseline;
 pub mod session_store;
 pub mod settings;
+pub mod story_plan;
 pub mod timeline_query;
 pub mod toolbox;
 pub mod vision_audit;
