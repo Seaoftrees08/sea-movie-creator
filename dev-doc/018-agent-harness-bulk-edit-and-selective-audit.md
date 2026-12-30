@@ -2,7 +2,7 @@
 
 - **ステータス**: Draft
 - **作成日**: 2026-11-25
-- **更新日**: 2026-11-28
+- **更新日**: 2026-12-30
 - **関連ドキュメント**:
   - 自律エージェントプラグイン基盤＆構成コンパイラ設計書（完了済み）: [`completed/012-agentic-plugin-architecture.md`](completed/012-agentic-plugin-architecture.md)
   - 外部プラグイン向け SDK・プロトコル互換性ポリシー: [`011-plugin-protocol-compatibility-policy.md`](011-plugin-protocol-compatibility-policy.md)
@@ -44,13 +44,13 @@
 
 > [!NOTE]
 > **用語区分（リポジトリ規約準拠）**:
-> - **機能モジュール（Feature Module）**: `sea-movie-creator` 本体に組み込まれる [`src/ai/bulk_edit.rs`](../src/ai/bulk_edit.rs)（新設）、[`src/ai/timeline_query.rs`](../src/ai/timeline_query.rs)（新設）、[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)、[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)、[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)、[`src/ai/mod.rs`](../src/ai/mod.rs)、[`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs)、[`Cargo.toml`](../Cargo.toml)。
+> - **機能モジュール（Feature Module）**: `sea-movie-creator` 本体に組み込まれる `src/ai/bulk_edit.rs`（新設）、`src/ai/timeline_query.rs`（新設）、[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)、[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)、[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)、[`src/ai/mod.rs`](../src/ai/mod.rs)、[`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs)、[`Cargo.toml`](../Cargo.toml)。
 > - **プロトコル / プラグイン（Plugin）**: 着脱可能な外部エージェントプロトコルと基準プラグインである [`plugins_src/sea-agent-protocol/src/lib.rs`](../plugins_src/sea-agent-protocol/src/lib.rs) および [`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs)。
 
 ### 対象（In Scope）
 
-1. **決定論バルク編集ツール（`batch_update_subtitles` / `batch_update_clips`）** の新設（[`src/ai/bulk_edit.rs`](../src/ai/bulk_edit.rs)・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）。
-2. **軽量テキストクエリ＆集計ツール（`query_timeline_clips`）** の新設（[`src/ai/timeline_query.rs`](../src/ai/timeline_query.rs)・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）。
+1. **決定論バルク編集ツール（`batch_update_subtitles` / `batch_update_clips`）** の新設（`src/ai/bulk_edit.rs`・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）。
+2. **軽量テキストクエリ＆集計ツール（`query_timeline_clips`）** の新設（`src/ai/timeline_query.rs`・[`src/ai/toolbox.rs`](../src/ai/toolbox.rs)）。
 3. **`audit_timeline_slides` の選別フィルタ拡張＋セッション内 Vision 監査キャッシュ**（[`src/ai/vision_audit.rs`](../src/ai/vision_audit.rs)・[`src/ai/agent_host.rs`](../src/ai/agent_host.rs)）。
 4. **案 A（初回取り込み完了後のフォルダ添付自動解除）＋既読フォルダ再走査ガード＋ステップ上限連動＋連続エラーガード＋3 段階ルーティングプロンプト**（[`src/ui/ai_chat_panel.rs`](../src/ui/ai_chat_panel.rs)・[`plugins_src/sea-agent-protocol/src/lib.rs`](../plugins_src/sea-agent-protocol/src/lib.rs)・[`plugins_src/sea-agent-director/src/director.rs`](../plugins_src/sea-agent-director/src/director.rs)）。
 
@@ -316,6 +316,12 @@ flowchart TD
 ---
 
 ## 7. テスト計画・受け入れ基準
+
+### [019 AI 動画制作](019-ai-movie-quality.md) との分担
+
+- 018 は検索、一括変更、選別監査、再読込防止の共通機能を提供する。下記 Phase 1〜4 は単独で完了可能。019 の Q0 は既存の 012・016 を対象に先行できる。
+- 019 はシーンから対象クリップ ID を解決し、018 の `query_timeline_clips` → `batch_update_subtitles` / `batch_update_clips` → `post_check` を再利用する。範囲外の変更、必須対象のスキップ、適用直前の条件違反は 019 のホスト側で検出する。
+- 018 の元写真監査キャッシュと 019 の合成後フレームの検査結果を区別する。字幕位置だけの変更でも合成結果は変わる。018 のヒットを合成後の検査合格と扱わない。
 
 ### 段階的実装プラン（Phase 分割）
 - **Phase 1（ホスト軽量クエリ＆決定論バルク編集）**:

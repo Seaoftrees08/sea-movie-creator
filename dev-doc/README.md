@@ -35,7 +35,7 @@
 | 003 | タイムラインクリップ表示・再生FPS・音声再生・プレビュー画質の抜本改修 | Implemented | [`completed/003-playback-audio-quality-and-clip-tile-fix.md`](completed/003-playback-audio-quality-and-clip-tile-fix.md) |
 | - | 市場調査・開発戦略レポート | Reference | [`loadmap/Market Research.md`](loadmap/Market%20Research.md) |
 | - | 機能モジュール・プラグイン開発ロードマップ（要件・優先順位） | Draft | [`loadmap/Plugin Loadmap.md`](loadmap/Plugin%20Loadmap.md) |
-| - | 自律エージェントプラグイン 将来拡張メモ | Memo | [`loadmap/Agent-Future-Features.md`](loadmap/Agent-Future-Features.md) |
+| - | AI 動画制作ロードマップ（実装状況・Q0〜Q9） | Draft | [`loadmap/Agent-Future-Features.md`](loadmap/Agent-Future-Features.md) |
 | 004 | Phase P0 設計書：本体前提基盤機能モジュール（キャラプリセット・連続字幕入力・APIキーガイド・プラグイン統合窓口） | Draft | [`004-phase-p0-core-prerequisites.md`](004-phase-p0-core-prerequisites.md) |
 | 005 | Phase P1 設計書：音声作成機能モジュール＆外部 TTS プラグイン（TTS 連携・尺自動伸縮・リップル・間・キャッシュ） | Draft | [`005-phase-p1-tts-voice-plugin.md`](005-phase-p1-tts-voice-plugin.md) |
 | 006 | Phase P2 設計書：感情連動立ち絵・定番演出自動配置（機能モジュール） | Draft | [`006-phase-p2-tachie-ai-effects-plugin.md`](006-phase-p2-tachie-ai-effects-plugin.md) |
@@ -49,5 +49,6 @@
 | 014 | AI チャット継続性修正・作業中／完了状態の可視化・選択＆コピー対応設計書 | Implemented | [`completed/014-ai-chat-reliability-status-and-copy.md`](completed/014-ai-chat-reliability-status-and-copy.md) |
 | 015 | AI 実行中アクティビティ・思考ストリーム可視化＆質問早期表示設計書 | Implemented | [`completed/015-ai-activity-ui-and-early-ask.md`](completed/015-ai-activity-ui-and-early-ask.md) |
 | 016 | 追加編集時の写真・字幕クロス監査、EXIF 向き自動補正、CLI Vision 対応＆画像トークン圧縮設計書 | Implemented | [`completed/016-ai-vision-audit-exif-and-token-compression.md`](completed/016-ai-vision-audit-exif-and-token-compression.md) |
-| 017 | エディタ UX 改善設計書（タイムライン再生位置追随・プレビュー画面外カラー＆境界・JSON 設定ハイライト） | Implemented | [`completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md`](completed/017-editor-ux-timeline-follow-backdrop-json-hl.md) |
+| 017 | エディタ UX 改善設計書（タイムライン再生位置追随・プレビュー画面外カラー＆境界・JSON 設定ハイライト） | Implemented | [`completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md`](completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md) |
 | 018 | エージェントハーネス高度化設計書（決定論バルク編集・軽量クエリ・選別＆キャッシュ監査・既読フォルダ保護） | Draft | [`018-agent-harness-bulk-edit-and-selective-audit.md`](018-agent-harness-bulk-edit-and-selective-audit.md) |
+| 019 | AI 動画制作の品質改善（制作要件・絵コンテ・デザイン・下書き検査・Rust ツール） | Draft | [`019-ai-movie-quality.md`](019-ai-movie-quality.md) |
