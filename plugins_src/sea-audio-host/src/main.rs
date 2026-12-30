@@ -6,7 +6,7 @@
 mod backends;
 mod builtin_dsp;
 
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufWriter};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -187,7 +187,7 @@ fn handle_describe(format: WireAudioPluginFormat, bundle_path: &str) -> AudioWor
 fn main() -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
     let mut state = WorkerState::new();
 

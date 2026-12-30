@@ -2,7 +2,7 @@
 //!
 //! ホストへの出力はすべて `stdout` 1 行 JSON とし、診断ログは `stderr` へのみ書き出します。
 
-use std::io::{self, BufReader, StdinLock, StdoutLock};
+use std::io::{self, StdinLock, StdoutLock};
 
 use sea_agent_protocol::{
     AgentAskChoice, AgentAskField, AgentLlmMessage, AgentLlmToolCall, AgentThinkingBlock,
@@ -46,7 +46,7 @@ pub struct AgentLlmReply {
 
 /// ホストとの双方向 NDJSON 会話セッション I/O ハンドル。
 pub struct AgentTransport<'a> {
-    reader: BufReader<StdinLock<'a>>,
+    reader: StdinLock<'a>,
     writer: StdoutLock<'a>,
     next_req_seq: u64,
     /// ホストが現在保有する利用可能ツール一覧（`updated_tools` で自動更新）。
@@ -58,7 +58,7 @@ impl<'a> AgentTransport<'a> {
     #[must_use]
     pub fn new(stdin: StdinLock<'a>, stdout: StdoutLock<'a>) -> Self {
         Self {
-            reader: BufReader::new(stdin),
+            reader: stdin,
             writer: stdout,
             next_req_seq: 1,
             available_tools: Vec::new(),
