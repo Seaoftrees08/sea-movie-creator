@@ -14,6 +14,7 @@ pub mod plugin_host;
 pub mod provider;
 pub mod providers;
 pub mod quality_baseline;
+pub mod quality_review;
 pub mod session_store;
 pub mod settings;
 pub mod story_plan;

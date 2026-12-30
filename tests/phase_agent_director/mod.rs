@@ -6,6 +6,7 @@ mod q1_requirements;
 mod q2_knowledge;
 mod q3_storyboard;
 mod q4_design;
+mod q5_review;
 
 use std::collections::BTreeMap;
 use std::fs;

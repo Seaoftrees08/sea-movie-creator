@@ -28,6 +28,10 @@ use crate::ai::provider::{
     AgentRuntimeSettings, AiAgentTurnRequest, AiContentPart, AiError, AiProvider, AiTokenUsage,
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
+use crate::ai::quality_review::{
+    ContactSheetOptions as DraftContactSheetOptions, QualityCheckOptions,
+    execute_check_draft_quality, execute_render_draft_contact_sheet,
+};
 use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
 use crate::ai::style_pack::{
     ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
@@ -397,6 +401,8 @@ impl HostToolRegistry {
         reg.register(Box::new(CompileStoryPlanTool));
         reg.register(Box::new(GetStylePresetTool));
         reg.register(Box::new(ApplySceneLayoutTool));
+        reg.register(Box::new(CheckDraftQualityTool));
+        reg.register(Box::new(RenderDraftContactSheetTool));
         reg
     }
 
@@ -1691,6 +1697,58 @@ impl AgentTool for ApplySceneLayoutTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_apply_scene_layout(args, ctx)
+    }
+}
+
+struct CheckDraftQualityTool;
+
+impl AgentTool for CheckDraftQualityTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(QualityCheckOptions))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "check_draft_quality".to_owned(),
+            category: "review".to_owned(),
+            description: "下書きタイムラインの字幕重なり・安全領域はみ出し・フォントサイズ・読み速度・仮字幕・短尺・空白・音割れリスク・確定要件違反を定量検査します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_check_draft_quality(args, ctx)
+    }
+}
+
+struct RenderDraftContactSheetTool;
+
+impl AgentTool for RenderDraftContactSheetTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(DraftContactSheetOptions))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "render_draft_contact_sheet".to_owned(),
+            category: "review".to_owned(),
+            description: "CPU ソフトウェア合成を用いて下書き代表フレーム（字幕合成済み）のコンタクトシート PNG を生成します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_render_draft_contact_sheet(args, ctx)
     }
 }
 

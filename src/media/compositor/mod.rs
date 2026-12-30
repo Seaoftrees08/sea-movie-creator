@@ -178,6 +178,132 @@ pub fn build_render_scene(
     }
 }
 
+/// GPU を使用せず純粋・安全な Rust で [`RenderScene`] を BGRA8 バッファへ合成する。
+///
+/// ヘッドレス環境や Q5 の `render_draft_contact_sheet` のフォールバック合成に使用します。
+#[must_use]
+// 出力座標とソース UV のアフィン逆写像で f32/f64/u32/usize を扱うため許容
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn composite_render_scene_cpu(
+    scene: &RenderScene,
+    out_width: u32,
+    out_height: u32,
+) -> VideoFrameBuffer {
+    let w = out_width.clamp(1, 4096);
+    let h = out_height.clamp(1, 4096);
+    let mut out = VideoFrameBuffer::solid_bgra8(w, h, scene.background_color);
+    let out_wf = f64::from(w);
+    let out_hf = f64::from(h);
+
+    for item in &scene.layers {
+        let opacity = item.visual.opacity.clamp(0.0, 1.0);
+        if opacity <= 1e-4 {
+            continue;
+        }
+        let src = &item.source_buffer;
+        if src.width == 0 || src.height == 0 {
+            continue;
+        }
+
+        // NDC 頂点 [TL, TR, BR, BL] を出力ピクセル座標へ変換
+        let to_px = |ndc: [f32; 2]| -> (f64, f64) {
+            (
+                (f64::from(ndc[0]) * 0.5 + 0.5) * out_wf,
+                (0.5 - f64::from(ndc[1]) * 0.5) * out_hf,
+            )
+        };
+        let p0 = to_px(item.quad_vertices[0].ndc_pos);
+        let p1 = to_px(item.quad_vertices[1].ndc_pos);
+        let p2 = to_px(item.quad_vertices[2].ndc_pos);
+        let p3 = to_px(item.quad_vertices[3].ndc_pos);
+
+        let ux = p1.0 - p0.0;
+        let uy = p1.1 - p0.1;
+        let vx = p3.0 - p0.0;
+        let vy = p3.1 - p0.1;
+        let det = ux * vy - uy * vx;
+        if det.abs() < 1e-6 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+
+        let min_x =
+            p0.0.min(p1.0)
+                .min(p2.0)
+                .min(p3.0)
+                .floor()
+                .clamp(0.0, out_wf - 1.0) as u32;
+        let max_x =
+            p0.0.max(p1.0)
+                .max(p2.0)
+                .max(p3.0)
+                .ceil()
+                .clamp(0.0, out_wf - 1.0) as u32;
+        let min_y =
+            p0.1.min(p1.1)
+                .min(p2.1)
+                .min(p3.1)
+                .floor()
+                .clamp(0.0, out_hf - 1.0) as u32;
+        let max_y =
+            p0.1.max(p1.1)
+                .max(p2.1)
+                .max(p3.1)
+                .ceil()
+                .clamp(0.0, out_hf - 1.0) as u32;
+
+        let src_w = src.width as usize;
+        let src_h = src.height as usize;
+        let out_w_usize = w as usize;
+
+        for oy in min_y..=max_y {
+            let py = f64::from(oy) + 0.5 - p0.1;
+            for ox in min_x..=max_x {
+                let px = f64::from(ox) + 0.5 - p0.0;
+                let u = (px * vy - py * vx) * inv_det;
+                let v = (ux * py - uy * px) * inv_det;
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    continue;
+                }
+                let sx = ((u * src_w as f64).floor() as usize).min(src_w - 1);
+                let sy = ((v * src_h as f64).floor() as usize).min(src_h - 1);
+                let sidx = (sy * src_w + sx) * 4;
+                if sidx + 3 >= src.data.len() {
+                    continue;
+                }
+                let sa = (f64::from(src.data[sidx + 3]) / 255.0) * opacity;
+                if sa <= 1e-4 {
+                    continue;
+                }
+                let didx = (oy as usize * out_w_usize + ox as usize) * 4;
+                if didx + 3 >= out.data.len() {
+                    continue;
+                }
+                let inv_a = 1.0 - sa;
+                out.data[didx] = (f64::from(src.data[sidx]) * sa
+                    + f64::from(out.data[didx]) * inv_a)
+                    .round() as u8;
+                out.data[didx + 1] = (f64::from(src.data[sidx + 1]) * sa
+                    + f64::from(out.data[didx + 1]) * inv_a)
+                    .round() as u8;
+                out.data[didx + 2] = (f64::from(src.data[sidx + 2]) * sa
+                    + f64::from(out.data[didx + 2]) * inv_a)
+                    .round() as u8;
+                out.data[didx + 3] = ((sa + (f64::from(out.data[didx + 3]) / 255.0) * inv_a)
+                    * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    out
+}
+
 const fn clip_contains_frame(clip: &Clip, frame: FrameIndex) -> bool {
     let start = clip.timeline_start.get();
     let end = start.saturating_add(clip.duration.get());
@@ -1045,6 +1171,53 @@ mod tests {
         assert_eq!(scene.layers[0].cache_key.asset_id, ok_id);
         assert!(!scene.layers[0].is_missing_placeholder);
         assert!(scene.layers[1].is_missing_placeholder);
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_compositor_blends_background_and_layer_buffer() -> Result<(), String> {
+        let fg = Arc::new(VideoFrameBuffer::solid_bgra8(
+            64,
+            64,
+            RgbaColor::new(255, 0, 0, 255),
+        ));
+        let visual = crate::media::visual_properties::EvaluatedVisual::from_components(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            crate::media::visual_properties::BlendMode::Normal,
+        );
+        let quad_vertices = compute_layer_quad_ndc(64, 64, 128, 128, &visual);
+        let scene = RenderScene {
+            project_width: 128,
+            project_height: 128,
+            background_color: RgbaColor::new(0, 0, 255, 255),
+            layers: vec![RenderLayerItem {
+                cache_key: GpuTextureKey {
+                    asset_id: AssetId::new("a_fg").map_err(|e| e.to_string())?,
+                    frame_index: 0,
+                    width: 64,
+                    height: 64,
+                },
+                source_buffer: fg,
+                visual,
+                quad_vertices,
+                is_missing_placeholder: false,
+            }],
+            has_missing_media: false,
+        };
+        let buf = composite_render_scene_cpu(&scene, 128, 128);
+        assert_eq!((buf.width, buf.height), (128, 128));
+        // 左上隅は青背景 (BGRA: 255, 0, 0, 255)
+        assert_eq!(&buf.data[0..4], &[255, 0, 0, 255]);
+        // 中央付近は赤前景 (BGRA: 0, 0, 255, 255)
+        let center_idx = (64 * 128 + 64) * 4;
+        assert_eq!(&buf.data[center_idx..center_idx + 4], &[0, 0, 255, 255]);
         Ok(())
     }
 }
