@@ -3,7 +3,7 @@
 - **ステータス**: Draft
 - **作成日**: 2026-11-18
 - **更新日**: 2026-12-30
-- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../completed/018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../completed/019-ai-movie-quality.md)
+- [全体ロードマップ](Plugin%20Loadmap.md) ／ [018 編集ツール](../completed/018-agent-harness-bulk-edit-and-selective-audit.md) ／ [019 制作・品質設計](../019-ai-movie-quality.md)
 
 ## 実装状況
 
@@ -23,7 +23,9 @@
 
 ## 次の開発順
 
-AI は意図の解釈、物語、文案、演出の選択と批評を担う。Rust 本体が計算・変更・検査をツールとして提供し、必須検査は AI が呼び忘れても適用前に必ず実行する。詳細と受け入れ条件は [019](../completed/019-ai-movie-quality.md) を正本とする。
+AI は意図の解釈、物語、文案、演出の選択と批評を担う。Rust 本体が計算・変更・検査をツールとして提供し、必須検査は AI が呼び忘れても適用前に必ず実行する。詳細と受け入れ条件は [019](../019-ai-movie-quality.md) を正本とする。
+
+> 残課題（`In Progress`）: Q3〜Q9 の Rust 機能モジュール・ツール実装と Q5 ホスト必須品質ゲート接続（`agent_host.rs` / `ai_chat_panel.rs`）は完了。`session_store.rs` での `StoryPlan` / `AssetFacts` / `QualityReport` / `PreferenceStore` 永続化拡張、`capabilities.rs` 能力情報公開、`plugins_src/sea-agent-director/src/director.rs` の Q3〜Q9 ツール連携は後続 PR で対応する。
 
 | 順序 | 状態 | 成果 | 前提 |
 |---|---|---|---|

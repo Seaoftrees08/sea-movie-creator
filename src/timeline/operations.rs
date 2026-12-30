@@ -1091,7 +1091,8 @@ fn apply_clip_parameter(
         | ParameterPath::SubtitleTextColor
         | ParameterPath::SubtitleOutlineColor
         | ParameterPath::SubtitleOutlineWidth
-        | ParameterPath::SubtitleAlignment => {
+        | ParameterPath::SubtitleAlignment
+        | ParameterPath::SubtitleMaxWidthPx => {
             let sub = clip_subtitle_mut(kind)?;
             apply_subtitle_parameter(sub, path, value)
         }
@@ -1356,6 +1357,26 @@ fn apply_subtitle_parameter(
                 ));
             };
             sub.alignment = *align;
+        }
+        ParameterPath::SubtitleMaxWidthPx => {
+            let ParameterValue::Number { value: width } = value else {
+                return Err(CommandError::Incompatible(
+                    "expected Number ParameterValue for max_width_px".to_owned(),
+                ));
+            };
+            if !width.is_finite() {
+                return Err(CommandError::Incompatible(
+                    "subtitle_max_width_px must be finite".to_owned(),
+                ));
+            }
+            if *width <= 0.0 {
+                sub.max_width_px = None;
+            } else {
+                // 非負・有限値は直上で検査済み。64..=4096 にクランプして安全に変換
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let clamped = (width.round().clamp(64.0, 4096.0)) as u32;
+                sub.max_width_px = Some(clamped);
+            }
         }
         _ => {
             return Err(CommandError::Incompatible(

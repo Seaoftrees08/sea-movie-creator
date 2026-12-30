@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ai::blueprint::{BgmBlueprintSpec, KenBurnsMotion};
-use crate::ai::creative_brief::{AssetRule, CreativeBrief, seconds_to_frames_rational};
+use crate::ai::creative_brief::{
+    AssetRule, AudioPolicy, ConstraintPriority, CreativeBrief, seconds_to_frames_rational,
+};
 use crate::ai::media_inspector::AllowedFolderScope;
 use crate::ai::toolbox::ToolExecutionContext;
 use crate::core::animation::{AnimatedParameter, EasingCurve, ExtrapolationMode, Keyframe};
@@ -23,6 +25,7 @@ use crate::core::time::{FrameCount, FrameIndex};
 use crate::media::visual_properties::{SubtitleProperties, TextAlignment, VisualProperties};
 use crate::timeline::command::{EditCommand, NewClipKind, NewClipSpec};
 use crate::timeline::document::{AssetKind, AssetPath, ClipKind, ProjectDocument};
+use crate::timeline::serialization::resolve_existing_asset_path;
 
 const MAX_STORY_SCENES: usize = 1_000;
 const MAX_TARGET_DURATION_SECONDS: f64 = 86_400.0;
@@ -573,8 +576,17 @@ pub fn allocate_scene_durations_rational(
     Ok(out)
 }
 
+fn fnv1a_64(input: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn sanitize_id_fragment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len() + 9);
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
             out.push(ch);
@@ -582,10 +594,11 @@ fn sanitize_id_fragment(raw: &str) -> String {
             out.push('_');
         }
     }
+    let suffix = fnv1a_64(raw) & 0xffff_ffff;
     if out.is_empty() {
-        "scene".to_owned()
+        format!("scene_{suffix:08x}")
     } else {
-        out
+        format!("{out}_{suffix:08x}")
     }
 }
 
@@ -613,14 +626,15 @@ fn resolve_or_import_image_asset(
     doc: &ProjectDocument,
     raw_key: &str,
     scope: Option<&AllowedFolderScope>,
-    imported_cache: &mut HashMap<String, (AssetRef, u32, u32, String)>,
+    project_dir: Option<&Path>,
+    imported_cache: &mut HashMap<String, (AssetRef, u32, u32, String, String)>,
     commands: &mut Vec<EditCommand>,
-) -> Result<(AssetRef, u32, u32, String), StoryPlanError> {
+) -> Result<(AssetRef, u32, u32, String, String), StoryPlanError> {
     if let Some(hit) = imported_cache.get(raw_key) {
         return Ok(hit.clone());
     }
 
-    // 既存ドキュメントに登録済みのアセット（ID・名称・パス）があれば優先再利用
+    // 既存ドキュメントに登録済みのアセット（ID・名称・パス・相対パス）があれば優先再利用
     let needle_low = raw_key.trim().to_ascii_lowercase();
     if let Some(existing) = doc.assets.iter().find(|a| {
         a.id.as_str().eq_ignore_ascii_case(raw_key.trim())
@@ -629,16 +643,30 @@ fn resolve_or_import_image_asset(
                 .absolute
                 .as_deref()
                 .is_some_and(|p| p.to_ascii_lowercase() == needle_low)
+            || a.path
+                .relative
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase() == needle_low)
+            || resolve_existing_asset_path(&a.path, project_dir)
+                .is_some_and(|p| p.display().to_string().to_ascii_lowercase() == needle_low)
     }) {
         let (w, h) = match existing.kind {
             AssetKind::Image { width, height } => (width.max(1), height.max(1)),
             _ => (1920, 1080),
         };
+        let label = format!(
+            "{} {} {} {}",
+            existing.id,
+            existing.name,
+            existing.path.relative.as_deref().unwrap_or(""),
+            existing.path.absolute.as_deref().unwrap_or("")
+        );
         let entry = (
             AssetRef::Id(existing.id.clone()),
             w,
             h,
             existing.id.as_str().to_owned(),
+            label,
         );
         imported_cache.insert(raw_key.to_owned(), entry.clone());
         return Ok(entry);
@@ -660,28 +688,45 @@ fn resolve_or_import_image_asset(
     let (w, h) = image::image_dimensions(&resolved_path)
         .map_err(|e| StoryPlanError::AssetAccessDenied(format!("{raw_key}: {e}")))?;
 
-    let asset_id_str = format!(
-        "a_sp_{}",
-        sanitize_id_fragment(&format!("{raw_key}_{}", imported_cache.len()))
-    );
+    let base_frag = sanitize_id_fragment(raw_key);
+    let mut seq = imported_cache.len();
+    let asset_id_str = loop {
+        let candidate = format!("a_sp_{base_frag}_{seq}");
+        let exists_in_doc = doc.assets.iter().any(|a| a.id.as_str() == candidate);
+        let exists_in_cache = imported_cache
+            .values()
+            .any(|(_, _, _, aid, _)| aid == &candidate);
+        if !exists_in_doc && !exists_in_cache {
+            break candidate;
+        }
+        seq += 1;
+    };
     let asset_id = AssetId::new(asset_id_str.clone())
         .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
     let name = resolved_path
         .file_name()
         .map_or_else(|| raw_key.to_owned(), |s| s.to_string_lossy().into_owned());
+    let abs_str = resolved_path.display().to_string();
+    let label = format!("{asset_id_str} {name} {abs_str}");
 
     commands.push(EditCommand::AddAsset {
         temp_id: None,
         id: Some(asset_id.clone()),
         name,
-        path: AssetPath::from_absolute(resolved_path.display().to_string()),
+        path: AssetPath::from_absolute(abs_str),
         kind: AssetKind::Image {
             width: w,
             height: h,
         },
     });
 
-    let entry = (AssetRef::Id(asset_id), w.max(1), h.max(1), asset_id_str);
+    let entry = (
+        AssetRef::Id(asset_id),
+        w.max(1),
+        h.max(1),
+        asset_id_str,
+        label,
+    );
     imported_cache.insert(raw_key.to_owned(), entry.clone());
     Ok(entry)
 }
@@ -960,20 +1005,67 @@ pub fn compile_story_plan_to_edit_command(
             )));
         }
 
-        for asset_key in &scene.asset_paths_or_ids {
-            check_forbidden_asset_violation(confirmed_brief, asset_key)?;
+        if confirmed_brief.is_some_and(|b| b.forbid_simultaneous_photos)
+            && scene.asset_paths_or_ids.len() > 1
+        {
+            return Err(StoryPlanError::CompileFailed(format!(
+                "scene `{}` has {} simultaneous photos while forbid_simultaneous_photos is active",
+                scene.scene_id,
+                scene.asset_paths_or_ids.len()
+            )));
         }
 
-        // 部分再生成時は対象シーンの既存クリップを削除（ロック済み字幕／素材は保持検証）
+        // 先に全素材を解決し、生キーと解決済みメタデータ（ID/名前/パス）の両方で Forbidden 検証を行う
+        let mut resolved_assets = Vec::with_capacity(scene.asset_paths_or_ids.len());
+        for raw_key in &scene.asset_paths_or_ids {
+            check_forbidden_asset_violation(confirmed_brief, raw_key)?;
+            let resolved = resolve_or_import_image_asset(
+                doc,
+                raw_key,
+                scope,
+                None,
+                &mut imported_cache,
+                &mut commands,
+            )?;
+            check_forbidden_asset_violation(confirmed_brief, &resolved.4)?;
+            resolved_assets.push(resolved);
+        }
+        let next_asset_ids: Vec<String> = resolved_assets.iter().map(|r| r.3.clone()).collect();
+
+        // 全体・部分いずれの再コンパイルでも既存クリップのロック検証・差分削除を行う（手動削除済み ID は安全スキップ）
         let mut preserved_subtitle_id: Option<String> = None;
-        if target_filter.is_some()
-            && let Some(old_ids) = existing_scene_clip_map.get(&scene.scene_id)
-        {
+        let mut existing_image_asset_ids: Vec<String> = Vec::new();
+        let mut existing_scene_bounds: Option<(u64, u64)> = None;
+        let mut old_clips_to_remove: Vec<String> = Vec::new();
+        if let Some(old_ids) = existing_scene_clip_map.get(&scene.scene_id) {
             for old_id in old_ids {
-                if let Some((_, existing_clip)) = find_clip_by_id(doc, old_id) {
-                    if let ClipKind::Subtitle(sub) = &existing_clip.kind
-                        && scene.subtitle_locked
-                    {
+                let Some((_, existing_clip)) = find_clip_by_id(doc, old_id) else {
+                    continue;
+                };
+                let cs = existing_clip.timeline_start.get();
+                let ce = cs.saturating_add(existing_clip.duration.get());
+                existing_scene_bounds = Some(
+                    existing_scene_bounds.map_or((cs, ce), |(ps, pe)| (ps.min(cs), pe.max(ce))),
+                );
+                let is_brief_protected_clip = confirmed_brief.is_some_and(|b| {
+                    b.manual_protection
+                        .protected_clip_ids
+                        .iter()
+                        .any(|pid| pid == old_id)
+                });
+                if is_brief_protected_clip {
+                    return Err(StoryPlanError::LockedSceneViolation(format!(
+                        "clip `{old_id}` is protected by CreativeBrief manual_protection"
+                    )));
+                }
+                if let ClipKind::Subtitle(sub) = &existing_clip.kind {
+                    let is_brief_protected_sub = confirmed_brief.is_some_and(|b| {
+                        b.manual_protection
+                            .protected_subtitle_texts
+                            .iter()
+                            .any(|t| !t.trim().is_empty() && t.trim() == sub.text.trim())
+                    });
+                    if scene.subtitle_locked || is_brief_protected_sub {
                         if scene
                             .subtitle
                             .as_deref()
@@ -987,64 +1079,78 @@ pub fn compile_story_plan_to_edit_command(
                         preserved_subtitle_id = Some(old_id.clone());
                         continue;
                     }
-                    if matches!(existing_clip.kind, ClipKind::Image { .. }) && scene.asset_locked {
-                        return Err(StoryPlanError::LockedSceneViolation(format!(
-                            "scene `{}` asset is locked and cannot be regenerated",
-                            scene.scene_id
-                        )));
-                    }
                 }
-                let cid = ClipId::new(old_id.clone())
-                    .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
-                commands.push(EditCommand::RemoveClip {
-                    clip_id: ClipRef::Id(cid),
-                });
+                if let ClipKind::Image { asset_id, .. } = &existing_clip.kind {
+                    existing_image_asset_ids.push(asset_id.as_str().to_owned());
+                }
+                old_clips_to_remove.push(old_id.clone());
             }
         }
+
+        // asset_locked は実際の素材集合が変化した場合のみ拒否し、字幕のみの再生成は許容する
+        if scene.asset_locked
+            && !existing_image_asset_ids.is_empty()
+            && existing_image_asset_ids != next_asset_ids
+        {
+            return Err(StoryPlanError::LockedSceneViolation(format!(
+                "scene `{}` asset is locked and cannot be changed",
+                scene.scene_id
+            )));
+        }
+
+        for old_id in old_clips_to_remove {
+            let cid =
+                ClipId::new(old_id).map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
+            commands.push(EditCommand::RemoveClip {
+                clip_id: ClipRef::Id(cid),
+            });
+        }
+
+        // 部分再生成時は非対象シーンとの衝突・ギャップを避けるため既存枠を保持する
+        let (eff_clip_start, eff_clip_dur, eff_slot_start, eff_slot_frames) = if target_filter
+            .is_some()
+            && let Some((bs, be)) = existing_scene_bounds
+            && be > bs
+        {
+            (bs, be - bs, bs, be - bs)
+        } else {
+            (
+                slot.clip_start_frame,
+                slot.clip_duration_frames,
+                slot.slot_start_frame,
+                slot.slot_frames,
+            )
+        };
 
         let mut clip_ids = Vec::new();
         let mut asset_ids = Vec::new();
         let sid_frag = sanitize_id_fragment(&scene.scene_id);
-        let dur_fc = FrameCount::new(slot.clip_duration_frames.max(1))
+        let dur_fc = FrameCount::new(eff_clip_dur.max(1))
             .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
-        let slot_fc = FrameCount::new(slot.slot_frames.max(1))
+        let slot_fc = FrameCount::new(eff_slot_frames.max(1))
             .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
 
         // 奇数・偶数で 2 レイヤーを交互に使い、隣接クロスフェードの同一レイヤー衝突を防ぐ
-        let base_layer_id = if idx % 2 == 0 {
-            find_or_create_layer_ref(
-                doc,
-                "l_sp_main_a",
-                "Story Main A",
-                &mut created_layers,
-                &mut commands,
-            )?
-        } else {
-            find_or_create_layer_ref(
-                doc,
-                "l_sp_main_b",
-                "Story Main B",
-                &mut created_layers,
-                &mut commands,
-            )?
-        };
+        let parity = if idx % 2 == 0 { "a" } else { "b" };
+        let base_layer_id = find_or_create_layer_ref(
+            doc,
+            &format!("l_sp_main_{parity}"),
+            &format!("Story Main {}", parity.to_uppercase()),
+            &mut created_layers,
+            &mut commands,
+        )?;
 
-        for (asset_idx, raw_key) in scene.asset_paths_or_ids.iter().enumerate() {
-            let (asset_ref, w, h, resolved_aid) = resolve_or_import_image_asset(
-                doc,
-                raw_key,
-                scope,
-                &mut imported_cache,
-                &mut commands,
-            )?;
+        for (asset_idx, (asset_ref, w, h, resolved_aid, _label)) in
+            resolved_assets.into_iter().enumerate()
+        {
             asset_ids.push(resolved_aid);
             let target_layer = if asset_idx == 0 {
                 base_layer_id.clone()
             } else {
                 find_or_create_layer_ref(
                     doc,
-                    &format!("l_sp_extra_{asset_idx}"),
-                    &format!("Story Extra {asset_idx}"),
+                    &format!("l_sp_extra_{asset_idx}_{parity}"),
+                    &format!("Story Extra {asset_idx} {}", parity.to_uppercase()),
                     &mut created_layers,
                     &mut commands,
                 )?
@@ -1058,7 +1164,7 @@ pub fn compile_story_plan_to_edit_command(
                 h,
                 canvas_w,
                 canvas_h,
-                slot.clip_duration_frames,
+                eff_clip_dur,
                 slot.fade_in_frames,
                 slot.fade_out_frames,
             );
@@ -1068,7 +1174,7 @@ pub fn compile_story_plan_to_edit_command(
                 layer_id: target_layer,
                 clip: Box::new(NewClipSpec {
                     name: format!("[{}:{}] {}", chapter.title, scene.scene_id, scene.purpose),
-                    timeline_start: FrameIndex::new(slot.clip_start_frame),
+                    timeline_start: FrameIndex::new(eff_clip_start),
                     duration: dur_fc,
                     effect_offset_frames: 0,
                     effect_duration_frames: None,
@@ -1103,7 +1209,7 @@ pub fn compile_story_plan_to_edit_command(
                 layer_id: sub_layer,
                 clip: Box::new(NewClipSpec {
                     name: format!("Sub: {}", scene.scene_id),
-                    timeline_start: FrameIndex::new(slot.slot_start_frame),
+                    timeline_start: FrameIndex::new(eff_slot_start),
                     duration: slot_fc,
                     effect_offset_frames: 0,
                     effect_duration_frames: None,
@@ -1132,10 +1238,49 @@ pub fn compile_story_plan_to_edit_command(
         });
     }
 
+    // 全体再コンパイル時に削除されたシーンの既存クリップを除去する
+    if target_filter.is_none() {
+        let mut stale_removals = Vec::new();
+        for (old_scene_id, old_ids) in existing_scene_clip_map {
+            if !seen_ids.contains(old_scene_id.as_str()) {
+                for old_id in old_ids {
+                    if find_clip_by_id(doc, old_id).is_some() {
+                        stale_removals.push(old_id.clone());
+                    }
+                }
+                scene_clip_map.remove(old_scene_id);
+            }
+        }
+        for old_id in stale_removals {
+            let cid =
+                ClipId::new(old_id).map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
+            commands.insert(
+                0,
+                EditCommand::RemoveClip {
+                    clip_id: ClipRef::Id(cid),
+                },
+            );
+        }
+
+        // BGM 指定時は AudioPolicy を検証して拒否する
+        if plan.bgm.is_some()
+            && confirmed_brief.is_some_and(|b| {
+                b.audio_priority == ConstraintPriority::Required
+                    && matches!(
+                        b.audio_policy,
+                        AudioPolicy::NoMusic | AudioPolicy::MuteAllAudio
+                    )
+            })
+        {
+            return Err(StoryPlanError::CompileFailed(
+                "BGM is forbidden by confirmed CreativeBrief audio_policy".to_owned(),
+            ));
+        }
+    }
+
     let summary = format!(
-        "StoryPlan compiled: {} scenes, {total_frames} frames (target={:?})",
-        resolved_scenes.len(),
-        target_scene_ids
+        "StoryPlan compiled: {} scenes, {total_frames} frames (target={target_scene_ids:?})",
+        resolved_scenes.len()
     );
 
     Ok(CompiledStoryPlanResult {
@@ -1159,20 +1304,54 @@ pub fn execute_compile_story_plan(
     let parsed: CompileStoryPlanArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid compile_story_plan arguments: {e}"))?;
 
+    let fingerprint = format!(
+        "compile_story_plan::{}",
+        serde_json::to_string(args).map_err(|e| e.to_string())?
+    );
+    if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
+        "compile_story_plan",
+        parsed.operation_id.as_deref(),
+        &fingerprint,
+    )? {
+        return Ok(replayed);
+    }
     ctx.sandbox
         .check_expected_revision(parsed.expected_draft_revision)?;
 
-    let fingerprint = serde_json::to_string(args).map_err(|e| e.to_string())?;
-    if let Some(replayed) = ctx
-        .sandbox
-        .check_or_replay_operation(parsed.operation_id.as_deref(), &fingerprint)?
-    {
-        return Ok(replayed);
+    // ホスト保有のロック状態を計画へ強制反映し、AI が false を渡して突破できないようにする
+    let mut enforced_plan = parsed.plan.clone();
+    for chapter in &mut enforced_plan.chapters {
+        if ctx.sandbox.locked_chapters().contains(&chapter.chapter_id) {
+            chapter.locked = true;
+        }
+        for scene in &mut chapter.scenes {
+            if let Some(locked_text) = ctx.sandbox.locked_scene_subtitles().get(&scene.scene_id) {
+                scene.subtitle_locked = true;
+                if scene
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|next| next.trim() != locked_text.trim())
+                {
+                    return Err(StoryPlanError::LockedSceneViolation(format!(
+                        "scene `{}` subtitle is locked by host",
+                        scene.scene_id
+                    ))
+                    .to_string());
+                }
+            }
+            if ctx
+                .sandbox
+                .locked_scene_assets()
+                .contains_key(&scene.scene_id)
+            {
+                scene.asset_locked = true;
+            }
+        }
     }
 
     let compiled = compile_story_plan_to_edit_command(
         ctx.sandbox.draft_document(),
-        &parsed.plan,
+        &enforced_plan,
         Some(ctx.folder_scope),
         ctx.confirmed_brief,
         ctx.sandbox.scene_clip_map(),
@@ -1184,6 +1363,31 @@ pub fn execute_compile_story_plan(
     ctx.sandbox
         .set_scene_clip_map(compiled.scene_clip_map.clone());
 
+    // 新たにロック指定された章・字幕・素材をホスト側へ永続記録する
+    for chapter in &enforced_plan.chapters {
+        if chapter.locked {
+            ctx.sandbox.lock_chapter(chapter.chapter_id.clone());
+        }
+        for scene in &chapter.scenes {
+            if scene.subtitle_locked
+                && let Some(ref text) = scene.subtitle
+            {
+                ctx.sandbox
+                    .lock_scene_subtitle(scene.scene_id.clone(), text.clone());
+            }
+            if scene.asset_locked
+                && let Some(resolved) = compiled
+                    .resolved_scenes
+                    .iter()
+                    .find(|r| r.scene_id == scene.scene_id)
+                && !resolved.asset_ids.is_empty()
+            {
+                ctx.sandbox
+                    .lock_scene_assets(scene.scene_id.clone(), resolved.asset_ids.clone());
+            }
+        }
+    }
+
     let result = json!({
         "applied_to_draft": true,
         "draft_revision": ctx.sandbox.draft_revision(),
@@ -1192,8 +1396,12 @@ pub fn execute_compile_story_plan(
         "resolved_scenes": compiled.resolved_scenes,
         "scene_clip_map": compiled.scene_clip_map,
     });
-    ctx.sandbox
-        .record_operation(parsed.operation_id.as_deref(), fingerprint, result.clone());
+    ctx.sandbox.record_operation(
+        "compile_story_plan",
+        parsed.operation_id.as_deref(),
+        fingerprint,
+        result.clone(),
+    );
     Ok(result)
 }
 

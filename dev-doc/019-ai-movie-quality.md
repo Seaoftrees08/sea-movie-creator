@@ -1,22 +1,22 @@
 # [019] AI 動画制作の品質改善と Rust 編集ツール
 
-- **ステータス**: Implemented
+- **ステータス**: In Progress（Rust 機能モジュール・Q3〜Q9 ツール基盤および Q5 ホスト必須品質ゲート接続まで実装済み。セッション永続化拡張・`capabilities.rs` / Director 連携は残課題）
 - **作成日**: 2026-12-30
 - **更新日**: 2026-12-30
-- **関連ドキュメント**: [開発順と進捗](../loadmap/Agent-Future-Features.md)・[実況制作との接続](../loadmap/Plugin%20Loadmap.md)・[012](012-agentic-plugin-architecture.md)・[016](016-ai-vision-audit-exif-and-token-compression.md)・[018](018-agent-harness-bulk-edit-and-selective-audit.md)・[利用ガイド](../../docs/ai-and-plugins.md)・[連携仕様](../../docs/plugins/ai-and-mcp.md)
+- **関連ドキュメント**: [開発順と進捗](loadmap/Agent-Future-Features.md)・[実況制作との接続](loadmap/Plugin%20Loadmap.md)・[012](completed/012-agentic-plugin-architecture.md)・[016](completed/016-ai-vision-audit-exif-and-token-compression.md)・[018](completed/018-agent-harness-bulk-edit-and-selective-audit.md)・[利用ガイド](../docs/ai-and-plugins.md)・[連携仕様](../docs/plugins/ai-and-mcp.md)
 
 ## 1. 概要・目的
 
 「全体 3 分、最後の 10 秒は集合写真を静止、BGM なし、上品に」という依頼で、AI は「上品」の解釈、写真の選択と順序、字幕案を決める。Rust は 30 fps なら総尺 5,400 フレーム、末尾 300 フレームを先に確保し、残り 5,100 フレームを配分する。最後の静止区間には動きやクロスフェードを侵入させず、音楽素材が存在しても追加しない。
 
-[Director](../../plugins_src/sea-agent-director/src/director.rs) は希望確認と写真解析から直接構成案を生成する。現状の [コンパイラ](../../src/ai/blueprint.rs) はタイトル秒数を重みに変換し、[下書き検証](../../src/ai/toolbox.rs) はコマンドの適用可否を確認する。これらに、ユーザーの指定と完成状態の照合、シーンの目的に沿った演出、合成後の検査を加える。
+[Director](../plugins_src/sea-agent-director/src/director.rs) は希望確認と写真解析から直接構成案を生成する。現状の [コンパイラ](../src/ai/blueprint.rs) はタイトル秒数を重みに変換し、[下書き検証](../src/ai/toolbox.rs) はコマンドの適用可否を確認する。これらに、ユーザーの指定と完成状態の照合、シーンの目的に沿った演出、合成後の検査を加える。
 
 ## 2. スコープ
 
 ### 対象
 
 - Q0〜Q5 で写真・タイトル・字幕・BGM の初回制作から追加修正までを扱う。Manual と Autopilot で同じ必須検査を通す。
-- Q6〜Q9 は被写体、音楽、参考動画、動画区間への拡張。各段階を能力単位で公開し、[P0〜P5](../loadmap/Plugin%20Loadmap.md) 未導入でも写真制作を成立させる。
+- Q6〜Q9 は被写体、音楽、参考動画、動画区間への拡張。各段階を能力単位で公開し、[P0〜P5](loadmap/Plugin%20Loadmap.md) 未導入でも写真制作を成立させる。
 
 ### 対象外
 
@@ -84,7 +84,7 @@ Q4 は既存 3 スタイルの互換性を保ち、明るい余白主体の式�
 
 ### 5.1 ツールの公開
 
-[HostToolRegistry](../../src/ai/toolbox.rs) に機能モジュールの処理を登録し、[能力情報](../../src/ai/capabilities.rs) と入力 JSON Schema、使用例、コストを公開する。Director に必要な段階のツールだけ提示する。必須処理は Rust の関数をホストからも直接呼べるようにし、検査を通すための LLM 往復を不要にする。
+[HostToolRegistry](../src/ai/toolbox.rs) に機能モジュールの処理を登録し、[能力情報](../src/ai/capabilities.rs) と入力 JSON Schema、使用例、コストを公開する。Director に必要な段階のツールだけ提示する。必須処理は Rust の関数をホストからも直接呼べるようにし、検査を通すための LLM 往復を不要にする。
 
 以下は新規ツール案。R は `ReadOnly`、D は `DraftMutation`。素材は登録済み ID で指定し、ホストがアクセス範囲を検証する。外部保存や書き出しは既存の `ExternalSideEffect` 承認経路へ分離する。
 
@@ -108,7 +108,7 @@ D は対象 ID、期待する下書き版、操作 ID を受け取る。同じ�
 ### 5.2 品質検査と適用の境界
 
 - 検査状態は `pass / fail / unknown / not_applicable`。必須検査の fail・unknown は適用を保留し、不足情報か修正案を提示する。任意検査の未実施は理由を表示する。AI の主観評価で必須違反を相殺しない。
-- [字幕描画](../../src/media/subtitle_renderer.rs) と [合成処理](../../src/media/compositor/mod.rs) を再利用し、各シーンの代表点、切替前後、移動の端点を上限内で抽出する。時間方向の評価には連続フレームと音声解析を併用。サンプルだけで全区間の無欠陥を保証しない。
+- [字幕描画](../src/media/subtitle_renderer.rs) と [合成処理](../src/media/compositor/mod.rs) を再利用し、各シーンの代表点、切替前後、移動の端点を上限内で抽出する。時間方向の評価には連続フレームと音声解析を併用。サンプルだけで全区間の無欠陥を保証しない。
 - AI は `scene_id / frame / issue / evidence / suggested_action` を返す。Rust が許可された対象・操作に限定して修正し、018 の変更後検査と再描画を行う。初期案は最大 2 周。改善なし、同一指摘の再発、予算切れ、キャンセル時に停止し、必須違反を増やした候補は破棄する。
 - 合成キャッシュは素材版、配置、字幕、フォント、解像度、時刻、描画設定を含め、隣接する遷移も失効させる。Vision 批評の再利用にはモデル・指示・基準の版も含める。
 - 提案時と適用直前にホストがライブ版、確定要件版、コマンドの一致を確認し、実際の適用候補に対して dry-run と必須検査を再実行する。直接の編集コマンド経由も同じ経路に集約する。変更後の古い承認は失効させ、承認済みの一括適用を 1 回の Undo で戻す。
@@ -127,7 +127,7 @@ D は対象 ID、期待する下書き版、操作 ID を受け取る。同じ�
 
 ## 7. テスト計画・受け入れ基準
 
-Q0 で現行版の結果を記録し、未達項目は再現ケースとして管理する。実装後は各機能モジュール末尾の単体テストと [Director 結合テスト](../../tests/phase_agent_director/mod.rs) で以下を固定する。
+Q0 で現行版の結果を記録し、未達項目は再現ケースとして管理する。実装後は各機能モジュール末尾の単体テストと [Director 結合テスト](../tests/phase_agent_director/mod.rs) で以下を固定する。
 
 | 段階 | 合格条件 |
 |---|---|

@@ -138,6 +138,7 @@ fn q5_tools_render_contact_sheet_with_cache_and_expose_schemas()
         max_frames: 4,
         tile_width: 320,
         tile_height: 180,
+        include_base64: true,
         ..ContactSheetOptions::default()
     };
     let s1 = render_draft_contact_sheet(
@@ -230,7 +231,7 @@ fn q5_tools_render_contact_sheet_with_cache_and_expose_schemas()
         },
         path: ParameterPath::Y,
         value: ParameterValue::Animated {
-            param: AnimatedParameter::constant(220.0),
+            param: AnimatedParameter::constant(999.0),
         },
     };
     let regressed = reg_ctrl.try_apply_round(

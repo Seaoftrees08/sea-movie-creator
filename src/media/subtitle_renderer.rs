@@ -230,10 +230,14 @@ impl SubtitleRenderer {
         font_size: f32,
         max_width: u32,
     ) -> SubtitleLayoutMetrics {
-        let size_px = font_size.clamp(6.0, 240.0);
+        let size_px = if font_size.is_finite() {
+            font_size.clamp(6.0, 240.0)
+        } else {
+            42.0
+        };
         let wrap_width = max_width.clamp(64, 4096);
         let requested_font_family = sub.font_family.trim().to_owned();
-        let fallback_used = self.is_font_fallback_likely(&requested_font_family);
+        let mut fallback_used = self.is_font_fallback_likely(&requested_font_family);
 
         if sub.text.trim().is_empty() {
             return SubtitleLayoutMetrics {
@@ -248,14 +252,19 @@ impl SubtitleRenderer {
         }
 
         let line_height = (size_px * 1.35).max(8.0);
-        let outline_px = sub.outline_width.clamp(0.0, 16.0);
+        let outline_px = if sub.outline_width.is_finite() {
+            sub.outline_width.clamp(0.0, 16.0)
+        } else {
+            0.0
+        };
         let pad = outline_pad_px(outline_px);
+        let content_wrap_width = wrap_width.saturating_sub(pad.saturating_mul(2)).max(32);
 
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size_px, line_height));
         let mut borrowed = buffer.borrow_with(&mut self.font_system);
         // u32 折り返し幅は画面解像度範囲内で f32 へ安全に変換可能
         #[allow(clippy::cast_precision_loss)]
-        borrowed.set_size(Some(wrap_width as f32), None);
+        borrowed.set_size(Some(content_wrap_width as f32), None);
         let family = resolve_font_family(&sub.font_family);
         let align = match sub.alignment {
             TextAlignment::Left => Align::Left,
@@ -279,16 +288,31 @@ impl SubtitleRenderer {
             max_bottom = max_bottom.max(run.line_top + run.line_height);
         }
 
-        let measured_width_px = if line_count == 0 {
+        let mut measured_width_px = if line_count == 0 {
             0
         } else {
             (max_line_w.ceil().max(1.0) as u32).saturating_add(pad * 2)
         };
-        let measured_height_px = if line_count == 0 {
+        let mut measured_height_px = if line_count == 0 {
             0
         } else {
             (max_bottom.ceil().max(line_height) as u32).saturating_add(pad * 2)
         };
+
+        // ヘッドレス Linux 等で CJK フォント欠落時に幅・行数が極端に縮むため、決定論的フロア推定で補正する
+        let (est_lines, est_w, est_h) =
+            estimate_subtitle_metrics_fallback(&sub.text, size_px, line_height, content_wrap_width);
+        let est_total_w = est_w.saturating_add(pad * 2);
+        let est_total_h = est_h.saturating_add(pad * 2);
+        if line_count == 0
+            || measured_height_px.saturating_mul(4) < est_total_h
+            || (measured_width_px.saturating_mul(4) < est_total_w && line_count < est_lines)
+        {
+            line_count = est_lines;
+            measured_width_px = est_total_w.min(wrap_width);
+            measured_height_px = est_total_h;
+            fallback_used = true;
+        }
 
         SubtitleLayoutMetrics {
             line_count,
@@ -303,19 +327,13 @@ impl SubtitleRenderer {
 
     fn is_font_fallback_likely(&self, requested: &str) -> bool {
         let lower = requested.trim().to_ascii_lowercase();
-        if lower.is_empty()
-            || lower == "serif"
-            || lower == "sans-serif"
-            || lower == "sans"
-            || lower == "monospace"
-            || lower == "mono"
-        {
+        if lower.is_empty() || lower == "serif" || lower == "sans-serif" || lower == "monospace" {
             return false;
         }
         !self
             .available_font_families()
             .iter()
-            .any(|entry| entry.family.eq_ignore_ascii_case(requested.trim()))
+            .any(|entry| entry.is_local && entry.family.eq_ignore_ascii_case(requested.trim()))
     }
 
     /// キャッシュを介さず字幕テキストと縁取りを BGRA8 バッファへ直接描画する。
@@ -666,6 +684,54 @@ fn outline_width_quantized(width: f32) -> u32 {
     (width.clamp(0.0, 100.0) * 10.0).round() as u32
 }
 
+// フォント欠落環境（ヘッドレス Linux CI 等）向けの文字幅ベース決定論折り返し推定
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn estimate_subtitle_metrics_fallback(
+    text: &str,
+    size_px: f32,
+    line_height: f32,
+    content_wrap_width: u32,
+) -> (usize, u32, u32) {
+    let wrap_f = content_wrap_width.max(32) as f32;
+    let mut lines = 0_usize;
+    let mut max_w = 0.0_f32;
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            lines += 1;
+            continue;
+        }
+        let mut cur_w = 0.0_f32;
+        let mut line_started = false;
+        for ch in raw_line.chars() {
+            let adv = if ch.is_ascii() {
+                size_px * 0.55
+            } else {
+                size_px
+            };
+            if line_started && cur_w + adv > wrap_f {
+                lines += 1;
+                max_w = max_w.max(cur_w);
+                cur_w = adv;
+            } else {
+                cur_w += adv;
+                line_started = true;
+            }
+        }
+        if line_started {
+            lines += 1;
+            max_w = max_w.max(cur_w);
+        }
+    }
+    let final_lines = lines.max(1);
+    let est_w = max_w.ceil().max(1.0) as u32;
+    let est_h = (line_height * final_lines as f32).ceil().max(line_height) as u32;
+    (final_lines, est_w, est_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +748,7 @@ mod tests {
             text_color: RgbaColor::new(255, 255, 255, 255),
             outline_color: RgbaColor::new(255, 0, 0, 255),
             outline_width: 3.0,
+            max_width_px: None,
             alignment: TextAlignment::Center,
             visual: VisualProperties::default(),
         };

@@ -17,8 +17,11 @@ use crate::ai::creative_brief::CreativeBrief;
 use crate::ai::media_inspector::AllowedFolderScope;
 use crate::ai::toolbox::ToolExecutionContext;
 use crate::core::color::RgbaColor;
-use crate::media::decoder::{BackendPreference, VideoFrameBuffer, open_video_decoder};
-use crate::timeline::document::ProjectDocument;
+use crate::media::decoder::{
+    BackendPreference, FramePixelFormat, VideoFrameBuffer, open_video_decoder,
+};
+use crate::timeline::document::{AssetKind, ProjectDocument};
+use crate::timeline::serialization::resolve_existing_asset_path;
 
 const fn default_max_sample_frames() -> usize {
     60
@@ -62,8 +65,11 @@ pub struct ReferenceStyleSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreferenceScope {
-    /// 単一シーン限定。
+    /// 単一シーン限定（プロジェクト跨ぎの同名 `scene_id` 衝突を防ぐ）。
     Scene {
+        /// 対象プロジェクト ID。
+        #[serde(default)]
+        project_id: String,
         /// 対象シーン ID。
         scene_id: String,
     },
@@ -103,6 +109,9 @@ pub struct StylePreferenceEntry {
     /// 作品外（ディスク）へ永続保存することをユーザーが明示許可したか。
     #[serde(default)]
     pub save_outside_project: bool,
+    /// この嗜好を作成したプロジェクト ID（`save_outside_project == false` 時のメモリ内分離用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_project_id: Option<String>,
 }
 
 /// 優先順位解決後の実効スタイル嗜好。
@@ -166,33 +175,54 @@ impl PreferenceStore {
         &self.entries
     }
 
-    /// `save_outside_project == true` のエントリのみを JSON ファイルへ保存する。
+    /// `save_outside_project == true` のエントリのみを JSON ファイルへ原子保存する。
     ///
     /// # Errors
     ///
     /// シリアライズまたはファイル書き込み失敗時にエラーを返す。
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        let persistable: Vec<&StylePreferenceEntry> = self
+        let persistable: Vec<StylePreferenceEntry> = self
             .entries
             .iter()
             .filter(|e| e.save_outside_project)
+            .cloned()
             .collect();
-        let json = serde_json::to_string_pretty(&persistable).map_err(|e| e.to_string())?;
+        let payload = Self {
+            entries: persistable,
+        };
+        let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::write(path, json).map_err(|e| e.to_string())
+        let tmp_name = format!(
+            ".{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("preferences.json")
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            e.to_string()
+        })
     }
 
-    /// JSON ファイルから永続化済み嗜好を読み込む。
+    /// JSON ファイルから永続化済み嗜好を読み込む（`{"entries": [...]}` および旧配列形式の両対応）。
     ///
     /// # Errors
     ///
     /// 読込またはデシリアライズ失敗時にエラーを返す。
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if let Ok(store) = serde_json::from_str::<Self>(&raw) {
+            return Ok(store);
+        }
         let entries: Vec<StylePreferenceEntry> =
             serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         Ok(Self { entries })
@@ -212,6 +242,13 @@ pub struct AnalyzeReferenceVideoArgs {
     pub cut_diff_threshold: f64,
 }
 
+fn read_rgb(buf: &VideoFrameBuffer, idx: usize) -> (u8, u8, u8) {
+    match buf.format {
+        FramePixelFormat::Rgba8 => (buf.data[idx], buf.data[idx + 1], buf.data[idx + 2]),
+        FramePixelFormat::Bgra8 => (buf.data[idx + 2], buf.data[idx + 1], buf.data[idx]),
+    }
+}
+
 fn mean_frame_diff(a: &VideoFrameBuffer, b: &VideoFrameBuffer) -> f64 {
     let grid = 16_usize;
     if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
@@ -228,9 +265,11 @@ fn mean_frame_diff(a: &VideoFrameBuffer, b: &VideoFrameBuffer) -> f64 {
             let aidx = (ay * a.width as usize + ax) * 4;
             let bidx = (by * b.width as usize + bx) * 4;
             if aidx + 2 < a.data.len() && bidx + 2 < b.data.len() {
-                let db = (f64::from(a.data[aidx]) - f64::from(b.data[bidx])).abs();
-                let dg = (f64::from(a.data[aidx + 1]) - f64::from(b.data[bidx + 1])).abs();
-                let dr = (f64::from(a.data[aidx + 2]) - f64::from(b.data[bidx + 2])).abs();
+                let (ar, ag, ab) = read_rgb(a, aidx);
+                let (br, bg, bb) = read_rgb(b, bidx);
+                let db = (f64::from(ab) - f64::from(bb)).abs();
+                let dg = (f64::from(ag) - f64::from(bg)).abs();
+                let dr = (f64::from(ar) - f64::from(br)).abs();
                 diff_sum += (db + dg + dr) / (3.0 * 255.0);
                 count += 1;
             }
@@ -263,9 +302,7 @@ fn summarize_palette(frames: &[(f64, &VideoFrameBuffer)]) -> (Vec<RgbaColor>, St
             while col < buf.width as usize {
                 let idx = (row * buf.width as usize + col) * 4;
                 if idx + 2 < buf.data.len() {
-                    let blue = buf.data[idx];
-                    let green = buf.data[idx + 1];
-                    let red = buf.data[idx + 2];
+                    let (red, green, blue) = read_rgb(buf, idx);
                     let key = (red / 32 * 32, green / 32 * 32, blue / 32 * 32);
                     *buckets.entry(key).or_insert(0) += 1;
                     r_sum += f64::from(red);
@@ -283,7 +320,7 @@ fn summarize_palette(frames: &[(f64, &VideoFrameBuffer)]) -> (Vec<RgbaColor>, St
     }
 
     let mut ranked: Vec<((u8, u8, u8), usize)> = buckets.into_iter().collect();
-    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let dominant_palette = ranked
         .into_iter()
         .take(4)
@@ -339,7 +376,11 @@ pub fn analyze_reference_frames(
         };
     }
 
-    let thr = cut_diff_threshold.clamp(0.05, 0.9);
+    let thr = if cut_diff_threshold.is_finite() {
+        cut_diff_threshold.clamp(0.05, 0.9)
+    } else {
+        default_cut_diff_threshold()
+    };
     let mut cut_times = vec![frames[0].0];
     for pair in frames.windows(2) {
         if mean_frame_diff(pair[0].1, pair[1].1) >= thr {
@@ -399,37 +440,88 @@ pub fn analyze_reference_video_from_doc(
     scope: Option<&AllowedFolderScope>,
     args: &AnalyzeReferenceVideoArgs,
 ) -> Result<ReferenceStyleSummary, String> {
+    analyze_reference_video_from_doc_in_project(doc, scope, None, args)
+}
+
+/// プロジェクトルートを考慮して動画全体から均等サンプリングしつつ参考スタイル特徴を集計する。
+///
+/// # Errors
+///
+/// アセット未存在、非動画、許可フォルダ外、動画デコード失敗時にエラーを返す。
+pub fn analyze_reference_video_from_doc_in_project(
+    doc: &ProjectDocument,
+    scope: Option<&AllowedFolderScope>,
+    project_dir: Option<&Path>,
+    args: &AnalyzeReferenceVideoArgs,
+) -> Result<ReferenceStyleSummary, String> {
     let asset = doc
         .assets
         .iter()
         .find(|a| a.id.as_str() == args.asset_id)
         .ok_or_else(|| format!("reference video asset not found: {}", args.asset_id))?;
-    let raw_path = asset.path.absolute.as_deref().ok_or_else(|| {
+    let meta_duration = match asset.kind {
+        AssetKind::Video {
+            source_duration, ..
+        } => Some(source_duration.as_seconds_f64()),
+        _ => {
+            return Err(format!(
+                "reference asset `{}` is not a video",
+                args.asset_id
+            ));
+        }
+    };
+    let resolved = resolve_existing_asset_path(&asset.path, project_dir).ok_or_else(|| {
         format!(
-            "reference video asset has no absolute path: {}",
-            args.asset_id
+            "reference video file not found: {}",
+            asset
+                .path
+                .absolute
+                .as_deref()
+                .or(asset.path.relative.as_deref())
+                .unwrap_or(&args.asset_id)
         )
     })?;
-    let path = Path::new(raw_path);
     let safe_path = if let Some(guard) = scope {
         guard
-            .validate_path(path)
+            .validate_path(&resolved)
             .map_err(|e| format!("reference video access denied: {e}"))?
-    } else if path.is_file() {
-        path.to_path_buf()
+    } else if resolved.is_file() {
+        resolved
     } else {
-        return Err(format!("reference video file not found: {raw_path}"));
+        return Err(format!(
+            "reference video file not found: {}",
+            resolved.display()
+        ));
     };
 
     let mut decoder = open_video_decoder(&safe_path, BackendPreference::Auto)
         .map_err(|e| format!("failed to open video decoder: {e}"))?;
     let limit = args.max_sample_frames.clamp(2, 180);
+    let total_dur = decoder
+        .info()
+        .duration_seconds
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .or_else(|| meta_duration.filter(|d| d.is_finite() && *d > 0.0));
+
     let mut owned_frames = Vec::with_capacity(limit);
-    while owned_frames.len() < limit {
-        match decoder.decode_next_frame() {
-            Ok(Some(f)) => owned_frames.push((f.pts_seconds, f.buffer)),
-            Ok(None) => break,
-            Err(err) => return Err(format!("failed to decode reference frame: {err}")),
+    if let Some(dur) = total_dur {
+        let denom = u32::try_from(limit.saturating_sub(1)).unwrap_or(1).max(1);
+        for i in 0..limit {
+            let idx = u32::try_from(i).unwrap_or(denom);
+            let t = (dur * f64::from(idx) / f64::from(denom)).min((dur - 0.001).max(0.0));
+            match decoder.decode_frame_at_seconds(t) {
+                Ok(Some(f)) => owned_frames.push((f.pts_seconds, f.buffer)),
+                Ok(None) => {}
+                Err(err) => return Err(format!("failed to decode reference frame: {err}")),
+            }
+        }
+    } else {
+        while owned_frames.len() < limit {
+            match decoder.decode_next_frame() {
+                Ok(Some(f)) => owned_frames.push((f.pts_seconds, f.buffer)),
+                Ok(None) => break,
+                Err(err) => return Err(format!("failed to decode reference frame: {err}")),
+            }
         }
     }
     let refs: Vec<(f64, &VideoFrameBuffer)> = owned_frames.iter().map(|(t, b)| (*t, b)).collect();
@@ -441,16 +533,33 @@ pub fn analyze_reference_video_from_doc(
 }
 
 fn scope_rank(
-    scope: &PreferenceScope,
+    entry: &StylePreferenceEntry,
     project_id: &str,
     genre: &str,
     scene_id: Option<&str>,
 ) -> Option<u8> {
-    match scope {
-        PreferenceScope::Scene { scene_id: sid } if scene_id == Some(sid.as_str()) => Some(4),
+    match &entry.scope {
+        PreferenceScope::Scene {
+            project_id: pid,
+            scene_id: sid,
+        } if pid == project_id && scene_id == Some(sid.as_str()) => Some(4),
         PreferenceScope::Project { project_id: pid } if pid == project_id => Some(3),
-        PreferenceScope::Genre { genre: g } if g.eq_ignore_ascii_case(genre) => Some(2),
-        PreferenceScope::Global => Some(1),
+        PreferenceScope::Genre { genre: g } if g.eq_ignore_ascii_case(genre) => {
+            if !entry.save_outside_project && entry.origin_project_id.as_deref() != Some(project_id)
+            {
+                None
+            } else {
+                Some(2)
+            }
+        }
+        PreferenceScope::Global => {
+            if !entry.save_outside_project && entry.origin_project_id.as_deref() != Some(project_id)
+            {
+                None
+            } else {
+                Some(1)
+            }
+        }
         _ => None,
     }
 }
@@ -482,7 +591,7 @@ pub fn resolve_effective_style_preferences(
     let mut applicable: Vec<(u8, &StylePreferenceEntry)> = store
         .entries()
         .iter()
-        .filter_map(|e| scope_rank(&e.scope, project_id, genre, scene_id).map(|r| (r, e)))
+        .filter_map(|e| scope_rank(e, project_id, genre, scene_id).map(|r| (r, e)))
         .collect();
     // 低い優先度から適用して高いスコープが上書きする
     applicable.sort_by_key(|(rank, _)| *rank);
@@ -490,7 +599,10 @@ pub fn resolve_effective_style_preferences(
         if let Some(ref v) = entry.preferred_style_id {
             style_id = Some(v.clone());
         }
-        if let Some(v) = entry.preferred_seconds_per_slide {
+        if let Some(v) = entry.preferred_seconds_per_slide
+            && v.is_finite()
+            && v > 0.0
+        {
             seconds_per_slide = Some(v);
         }
         if let Some(ref v) = entry.preferred_color_mood {
@@ -505,6 +617,7 @@ pub fn resolve_effective_style_preferences(
     // CreativeBrief の明示条件は参考特徴・保存済み嗜好より常に優先する
     if let Some(b) = brief {
         if let Some(min_sec) = b.min_seconds_per_photo
+            && min_sec.is_finite()
             && seconds_per_slide.is_some_and(|cur| cur + 1e-6 < min_sec)
         {
             overridden_by_brief.push(format!(
@@ -541,9 +654,10 @@ pub fn execute_analyze_reference_video(
 ) -> Result<Value, String> {
     let parsed: AnalyzeReferenceVideoArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid analyze_reference_video arguments: {e}"))?;
-    let summary = analyze_reference_video_from_doc(
+    let summary = analyze_reference_video_from_doc_in_project(
         ctx.sandbox.draft_document(),
         Some(ctx.folder_scope),
+        ctx.project_dir,
         &parsed,
     )?;
     serde_json::to_value(summary).map_err(|e| e.to_string())
@@ -570,5 +684,93 @@ mod tests {
         assert_eq!(summary.cut_lengths_seconds.len(), 3);
         assert_eq!(summary.pacing_label, "fast");
         assert_ne!(summary.dominant_palette.len(), 0);
+    }
+
+    #[test]
+    fn isolates_scene_and_private_preferences_and_roundtrips_json() -> Result<(), String> {
+        let mut store = PreferenceStore::new();
+        store.save_entry(StylePreferenceEntry {
+            id: "scene_p1".to_owned(),
+            scope: PreferenceScope::Scene {
+                project_id: "proj_a".to_owned(),
+                scene_id: "scene_1".to_owned(),
+            },
+            preferred_style_id: Some("style_a".to_owned()),
+            preferred_seconds_per_slide: None,
+            preferred_color_mood: None,
+            preferred_pacing: None,
+            save_outside_project: false,
+            origin_project_id: Some("proj_a".to_owned()),
+        });
+        store.save_entry(StylePreferenceEntry {
+            id: "private_global".to_owned(),
+            scope: PreferenceScope::Global,
+            preferred_style_id: None,
+            preferred_seconds_per_slide: Some(5.0),
+            preferred_color_mood: None,
+            preferred_pacing: Some("slow".to_owned()),
+            save_outside_project: false,
+            origin_project_id: Some("proj_a".to_owned()),
+        });
+        store.save_entry(StylePreferenceEntry {
+            id: "shared_global".to_owned(),
+            scope: PreferenceScope::Global,
+            preferred_style_id: Some("style_shared".to_owned()),
+            preferred_seconds_per_slide: None,
+            preferred_color_mood: None,
+            preferred_pacing: None,
+            save_outside_project: true,
+            origin_project_id: Some("proj_a".to_owned()),
+        });
+
+        // 別作品の同名 scene_id・非公開グローバルは適用されない
+        let proj_b = resolve_effective_style_preferences(
+            None,
+            None,
+            &store,
+            "proj_b",
+            "wedding",
+            Some("scene_1"),
+        );
+        assert_eq!(proj_b.style_id.as_deref(), Some("style_shared"));
+        assert!(proj_b.seconds_per_slide.is_none());
+        assert!(proj_b.pacing.is_none());
+
+        // 同一作品なら scene_id と非公開グローバルも適用される
+        let proj_a = resolve_effective_style_preferences(
+            None,
+            None,
+            &store,
+            "proj_a",
+            "wedding",
+            Some("scene_1"),
+        );
+        assert_eq!(proj_a.style_id.as_deref(), Some("style_a"));
+        assert_eq!(proj_a.seconds_per_slide, Some(5.0));
+
+        // JSON 形式が {"entries": [...]} でラウンドトリップすること
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sea_pref_roundtrip_{}", std::process::id()));
+        let path = tmp_dir.join("prefs.json");
+        store.save_to_file(&path)?;
+        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let parsed_val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        assert!(parsed_val.get("entries").is_some());
+        let loaded = PreferenceStore::load_from_file(&path)?;
+        assert_eq!(loaded.entries().len(), 1);
+        assert_eq!(loaded.entries()[0].id, "shared_global");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn summarize_palette_is_deterministic_on_tie() {
+        let c1 = VideoFrameBuffer::solid_bgra8(16, 16, RgbaColor::new(224, 64, 64, 255));
+        let c2 = VideoFrameBuffer::solid_bgra8(16, 16, RgbaColor::new(64, 64, 224, 255));
+        let frames = [(0.0, &c1), (1.0, &c2)];
+        let first = summarize_palette(&frames);
+        for _ in 0..8 {
+            assert_eq!(summarize_palette(&frames), first);
+        }
     }
 }

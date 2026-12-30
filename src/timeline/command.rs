@@ -126,6 +126,8 @@ pub enum ParameterPath {
     SubtitleOutlineWidth,
     /// 字幕水平揃え位置。
     SubtitleAlignment,
+    /// 字幕の自動折り返し上限幅（論理ピクセル、`0` 以下で解除）。
+    SubtitleMaxWidthPx,
     /// 音声プラグインスロットの有効／バイパスフラグ。
     PluginEnabled,
     /// 音声プラグインスロット内の任意パラメータ値。

@@ -3,7 +3,7 @@
 //! 固定尺・保護クリップ・`CreativeBrief` の固定区間を一切動かさず、
 //! 許容ずれ幅内のみ隣接カット境界を調整し、発話区間のみ滑らかなフェード付きで音量を減衰させます。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use schemars::JsonSchema;
@@ -18,6 +18,7 @@ use crate::core::ids::{ClipId, ClipRef};
 use crate::media::decoder::{BackendPreference, DecodedAudioPcm, open_audio_decoder};
 use crate::timeline::command::{EditCommand, ParameterPath, ParameterTarget, ParameterValue};
 use crate::timeline::document::{Clip, ClipKind, ProjectDocument};
+use crate::timeline::serialization::resolve_existing_asset_path;
 
 const fn default_min_beat_interval() -> f64 {
     0.25
@@ -160,6 +161,12 @@ pub struct AlignCutsToBeatsArgs {
     /// 境界移動を禁止する保護クリップ ID 一覧。
     #[serde(default)]
     pub protected_clip_ids: Vec<String>,
+    /// ビート解析の信頼度（指定時、`min_confidence` 未満なら 0 件調整で戻る）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_confidence: Option<f64>,
+    /// 吸着を許可する最小信頼度しきい値（省略時は制限なし）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
     /// 期待する `DraftSandbox` リビジョン。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_draft_revision: Option<u64>,
@@ -205,7 +212,7 @@ fn amplitude_to_db(amp: f64) -> f64 {
 
 /// デコード済み PCM 音声からエネルギー立ち上がりに基づいて拍・BPM・音量を解析する。
 #[must_use]
-// モノラル化・10ms包絡・適応ピーク検出・BPM中央値算出を1パス完結させるため許容
+// 10msホップのストリーミングRMS/ピーク集計・適応オンセット検出・BPM中央値算出を1パス完結させるため許容
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub fn analyze_audio_beats_from_pcm(
     asset_id: impl Into<String>,
@@ -215,9 +222,24 @@ pub fn analyze_audio_beats_from_pcm(
     min_beat_interval_seconds: f64,
 ) -> AudioBeatReport {
     let asset_id = asset_id.into();
-    let channels = usize::from(pcm.channels.max(1));
-    let sample_rate = pcm.sample_rate.max(1);
-    let total_samples = pcm.interleaved.len() / channels;
+    if pcm.sample_rate == 0 || pcm.channels == 0 {
+        return AudioBeatReport {
+            asset_id,
+            duration_seconds: 0.0,
+            sample_rate: pcm.sample_rate,
+            bpm: None,
+            confidence: 0.0,
+            peak_db: -120.0,
+            rms_db: -120.0,
+            beats: Vec::new(),
+        };
+    }
+    let channels = usize::from(pcm.channels);
+    let sample_rate = pcm.sample_rate;
+    let total_samples_raw = pcm.interleaved.len() / channels;
+    // 極端な長尺音声での過度な負荷を防ぐ（最大 10 分）
+    let max_frames = (sample_rate as usize).saturating_mul(600);
+    let total_samples = total_samples_raw.min(max_frames);
     let duration_seconds = total_samples as f64 / f64::from(sample_rate);
 
     if total_samples == 0 {
@@ -233,31 +255,47 @@ pub fn analyze_audio_beats_from_pcm(
         };
     }
 
-    let mut mono = Vec::with_capacity(total_samples);
+    // 10ms ホップ単位でストリーミング集計（全サンプル Vec<f64> コピーと逆相相殺を回避）
+    let hop = (sample_rate as usize / 100).max(1);
+    let hop_count = total_samples.div_ceil(hop);
+    let mut energy = Vec::with_capacity(hop_count);
     let mut peak = 0.0_f64;
-    let mut sq_sum = 0.0_f64;
-    for i in 0..total_samples {
-        let mut sum = 0.0_f64;
-        for ch in 0..channels {
-            sum += f64::from(pcm.interleaved[i * channels + ch]);
+    let mut total_sq_sum = 0.0_f64;
+    let mut total_channel_samples = 0_usize;
+
+    let mut frame_idx = 0_usize;
+    while frame_idx < total_samples {
+        let hop_end = (frame_idx + hop).min(total_samples);
+        let mut hop_sq_sum = 0.0_f64;
+        let mut hop_count_samples = 0_usize;
+        for i in frame_idx..hop_end {
+            let base = i * channels;
+            for ch in 0..channels {
+                let raw = f64::from(pcm.interleaved[base + ch]);
+                let s = if raw.is_finite() { raw } else { 0.0 };
+                peak = peak.max(s.abs());
+                let sq = s * s;
+                hop_sq_sum += sq;
+                total_sq_sum += sq;
+                hop_count_samples += 1;
+                total_channel_samples += 1;
+            }
         }
-        let sample = sum / channels as f64;
-        peak = peak.max(sample.abs());
-        sq_sum += sample * sample;
-        mono.push(sample);
+        let e = if hop_count_samples > 0 {
+            (hop_sq_sum / hop_count_samples as f64).sqrt()
+        } else {
+            0.0
+        };
+        energy.push(e);
+        frame_idx = hop_end;
     }
 
     let peak_db = amplitude_to_db(peak);
-    let rms_db = amplitude_to_db((sq_sum / total_samples as f64).sqrt());
-
-    // 10ms ホップの RMS エネルギー包絡を計算
-    let hop = (sample_rate as usize / 100).max(1);
-    let hop_count = mono.len().div_ceil(hop);
-    let mut energy = Vec::with_capacity(hop_count);
-    for chunk in mono.chunks(hop) {
-        let e = (chunk.iter().map(|s| s * s).sum::<f64>() / chunk.len().max(1) as f64).sqrt();
-        energy.push(e);
-    }
+    let rms_db = if total_channel_samples > 0 {
+        amplitude_to_db((total_sq_sum / total_channel_samples as f64).sqrt())
+    } else {
+        -120.0
+    };
 
     let mean_e = energy.iter().sum::<f64>() / energy.len().max(1) as f64;
     let var_e = energy
@@ -284,8 +322,12 @@ pub fn analyze_audio_beats_from_pcm(
         };
     }
 
-    let min_gap_hops = ((min_beat_interval_seconds.clamp(0.1, 2.0) * f64::from(sample_rate))
-        / hop as f64)
+    let safe_min_interval = if min_beat_interval_seconds.is_finite() {
+        min_beat_interval_seconds.clamp(0.1, 2.0)
+    } else {
+        default_min_beat_interval()
+    };
+    let min_gap_hops = ((safe_min_interval * f64::from(sample_rate)) / hop as f64)
         .round()
         .max(1.0);
     // min_gap_hops >= 1.0 で通常音声長範囲内
@@ -299,12 +341,14 @@ pub fn analyze_audio_beats_from_pcm(
     for i in 0..energy.len() {
         let cur = energy[i];
         let prev = if i > 0 { energy[i - 1] } else { 0.0 };
+        let prev2 = if i > 1 { energy[i - 2] } else { prev };
         let next = if i + 1 < energy.len() {
             energy[i + 1]
         } else {
             0.0
         };
-        let is_peak = cur >= threshold && cur >= prev && cur >= next && (cur - prev) > std_e * 0.1;
+        let rising = (cur - prev.min(prev2)) > std_e * 0.1;
+        let is_peak = cur >= threshold && cur >= prev && cur >= next && rising;
         if !is_peak {
             continue;
         }
@@ -337,6 +381,7 @@ pub fn analyze_audio_beats_from_pcm(
             intervals.sort_by(f64::total_cmp);
             let median = intervals[intervals.len() / 2];
             let raw_bpm = 60.0 / median;
+            let bpm_opt = (40.0..=240.0).contains(&raw_bpm).then_some(raw_bpm);
             let mean_i = intervals.iter().sum::<f64>() / intervals.len() as f64;
             let var_i = intervals
                 .iter()
@@ -344,11 +389,15 @@ pub fn analyze_audio_beats_from_pcm(
                 .sum::<f64>()
                 / intervals.len() as f64;
             let cv = var_i.sqrt() / mean_i.max(1e-6);
-            let conf = (1.0 - cv).clamp(0.2, 1.0);
-            ((40.0..=240.0).contains(&raw_bpm).then_some(raw_bpm), conf)
+            let mut conf = (1.0 - cv).clamp(0.2, 1.0);
+            // 拍数が 3 未満または BPM 推定不可時は過信を防ぐ
+            if beats.len() < 3 || bpm_opt.is_none() {
+                conf = conf.min(0.35);
+            }
+            (bpm_opt, conf)
         }
     } else {
-        (None, if beats.is_empty() { 0.0 } else { 0.3 })
+        (None, if beats.is_empty() { 0.0 } else { 0.25 })
     };
 
     AudioBeatReport {
@@ -373,25 +422,44 @@ pub fn analyze_audio_beats_from_doc(
     scope: Option<&AllowedFolderScope>,
     args: &AnalyzeAudioBeatsArgs,
 ) -> Result<AudioBeatReport, String> {
+    analyze_audio_beats_from_doc_in_project(doc, scope, None, args)
+}
+
+/// プロジェクトルートを考慮して相対パスも解決しながらビート解析を実行する。
+///
+/// # Errors
+///
+/// アセット未存在、許可フォルダ外、デコード失敗時にエラーを返す。
+pub fn analyze_audio_beats_from_doc_in_project(
+    doc: &ProjectDocument,
+    scope: Option<&AllowedFolderScope>,
+    project_dir: Option<&Path>,
+    args: &AnalyzeAudioBeatsArgs,
+) -> Result<AudioBeatReport, String> {
     let asset = doc
         .assets
         .iter()
         .find(|a| a.id.as_str() == args.asset_id)
         .ok_or_else(|| format!("audio asset not found: {}", args.asset_id))?;
-    let raw_path = asset
-        .path
-        .absolute
-        .as_deref()
-        .ok_or_else(|| format!("audio asset has no absolute path: {}", args.asset_id))?;
-    let path = Path::new(raw_path);
+    let resolved = resolve_existing_asset_path(&asset.path, project_dir).ok_or_else(|| {
+        format!(
+            "audio asset file not found: {}",
+            asset
+                .path
+                .absolute
+                .as_deref()
+                .or(asset.path.relative.as_deref())
+                .unwrap_or(&args.asset_id)
+        )
+    })?;
     let safe_path = if let Some(guard) = scope {
         guard
-            .validate_path(path)
+            .validate_path(&resolved)
             .map_err(|e| format!("audio access denied: {e}"))?
-    } else if path.is_file() {
-        path.to_path_buf()
+    } else if resolved.is_file() {
+        resolved
     } else {
-        return Err(format!("audio file not found: {raw_path}"));
+        return Err(format!("audio file not found: {}", resolved.display()));
     };
 
     let mut decoder = open_audio_decoder(&safe_path, BackendPreference::Auto)
@@ -426,9 +494,9 @@ fn fixed_segment_ranges(doc: &ProjectDocument, brief: Option<&CreativeBrief>) ->
             }
             SegmentPosition::End => {
                 if let Ok(len) = seconds_to_frames_rational(seg.duration_seconds, fps_num, fps_den)
-                    && total >= len
+                    && total > 0
                 {
-                    out.push((total - len, total));
+                    out.push((total.saturating_sub(len), total));
                 }
             }
             SegmentPosition::FrameRange {
@@ -482,97 +550,203 @@ pub fn plan_cut_alignment_to_beats(
     let mut adjustments = Vec::new();
     let mut skipped_protected = Vec::new();
 
-    for layer in &doc.layers {
-        let mut visuals: Vec<&Clip> = layer
-            .clips
-            .iter()
-            .filter(|c| matches!(c.kind, ClipKind::Image { .. } | ClipKind::Video { .. }))
-            .collect();
-        visuals.sort_by_key(|c| c.timeline_start.get());
+    // 低確度拍検出時は無理に境界を動かさずフォールバック
+    if let (Some(conf), Some(min_conf)) = (args.beat_confidence, args.min_confidence)
+        && (!conf.is_finite() || conf < min_conf)
+    {
+        return Ok(CutAlignmentResult {
+            adjustments,
+            skipped_protected,
+            command: EditCommand::Batch { commands },
+        });
+    }
 
-        for pair in visuals.windows(2) {
-            let prev = pair[0];
-            let next = pair[1];
-            let prev_end = prev
-                .timeline_start
-                .get()
-                .saturating_add(prev.duration.get());
-            let next_start = next.timeline_start.get();
-            if prev_end != next_start {
+    // 同一レイヤーおよび Q3 交互レイヤー双方の隣接視覚クリップを収集
+    let mut clip_state: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut visual_entries: Vec<(&Clip, &str, bool)> = Vec::new();
+    for layer in &doc.layers {
+        for clip in &layer.clips {
+            if matches!(clip.kind, ClipKind::Image { .. } | ClipKind::Video { .. }) {
+                clip_state.insert(
+                    clip.id.as_str(),
+                    (clip.timeline_start.get(), clip.duration.get()),
+                );
+                visual_entries.push((clip, layer.id.as_str(), layer.locked));
+            }
+        }
+    }
+    visual_entries.sort_by_key(|(c, _, _)| (c.timeline_start.get(), c.id.as_str()));
+
+    for pair in visual_entries.windows(2) {
+        let (prev, prev_layer_id, prev_locked) = pair[0];
+        let (next, next_layer_id, next_locked) = pair[1];
+        let Some(&(prev_start, prev_dur)) = clip_state.get(prev.id.as_str()) else {
+            continue;
+        };
+        let Some(&(next_start, next_dur)) = clip_state.get(next.id.as_str()) else {
+            continue;
+        };
+        if prev_start >= next_start {
+            continue;
+        }
+        let prev_end = prev_start.saturating_add(prev_dur);
+        let is_same_layer = prev_layer_id == next_layer_id;
+        let is_valid_cut = if is_same_layer {
+            prev_end == next_start
+        } else {
+            prev_end >= next_start && prev_end - next_start <= max_shift.saturating_mul(2)
+        };
+        if !is_valid_cut {
+            continue;
+        }
+        let cut_anchor = if is_same_layer { prev_end } else { next_start };
+        if let Some(ref allow_set) = filter
+            && (!allow_set.contains(prev.id.as_str()) || !allow_set.contains(next.id.as_str()))
+        {
+            continue;
+        }
+        if prev_locked
+            || next_locked
+            || protected.contains(prev.id.as_str())
+            || protected.contains(next.id.as_str())
+            || touches_fixed_range(prev, &fixed_ranges)
+            || touches_fixed_range(next, &fixed_ranges)
+        {
+            skipped_protected.push(format!("{}:{}", prev.id, next.id));
+            continue;
+        }
+
+        let Some(nearest_beat) = args
+            .beats
+            .iter()
+            .map(|b| b.frame_index)
+            .min_by_key(|&bf| bf.abs_diff(cut_anchor))
+        else {
+            continue;
+        };
+        let abs_diff = nearest_beat.abs_diff(cut_anchor);
+        if abs_diff == 0 || abs_diff > max_shift {
+            continue;
+        }
+
+        let shift =
+            i64::try_from(nearest_beat).unwrap_or(0) - i64::try_from(cut_anchor).unwrap_or(0);
+        let prev_new_dur = i64::try_from(prev_dur).unwrap_or(0) + shift;
+        let next_new_dur = i64::try_from(next_dur).unwrap_or(0) - shift;
+        let min_i64 = i64::try_from(min_frames).unwrap_or(1);
+        if prev_new_dur < min_i64 || next_new_dur < min_i64 {
+            continue;
+        }
+
+        // 交互レイヤー時の同一レイヤー内オーバーラップを事前防止
+        if !is_same_layer {
+            let new_prev_end =
+                u64::try_from(i64::try_from(prev_end).unwrap_or(0) + shift).unwrap_or(prev_end);
+            let new_next_start = nearest_beat;
+            let prev_collides = shift > 0
+                && visual_entries.iter().any(|(c, lid, _)| {
+                    *lid == prev_layer_id
+                        && c.id != prev.id
+                        && clip_state.get(c.id.as_str()).is_some_and(|&(cs, cd)| {
+                            prev_start < cs.saturating_add(cd) && cs < new_prev_end
+                        })
+                });
+            let next_collides = shift < 0
+                && visual_entries.iter().any(|(c, lid, _)| {
+                    *lid == next_layer_id
+                        && c.id != next.id
+                        && clip_state.get(c.id.as_str()).is_some_and(|&(cs, cd)| {
+                            new_next_start < cs.saturating_add(cd)
+                                && cs < next_start.saturating_add(next_dur)
+                        })
+                });
+            if prev_collides || next_collides {
                 continue;
             }
-            if let Some(ref allow_set) = filter
-                && !allow_set.contains(prev.id.as_str())
-                && !allow_set.contains(next.id.as_str())
-            {
-                continue;
-            }
-            if protected.contains(prev.id.as_str())
-                || protected.contains(next.id.as_str())
-                || touches_fixed_range(prev, &fixed_ranges)
-                || touches_fixed_range(next, &fixed_ranges)
-            {
+        }
+
+        // Video の source_in アンダーフロー・元尺オーバーフローを事前防止
+        if shift < 0
+            && let ClipKind::Video {
+                source_in,
+                playback_rate,
+                ..
+            } = &next.kind
+        {
+            let fps_f = doc.fps.as_f64().max(1.0);
+            // フレーム数→秒の換算（通常動画長範囲内）
+            #[allow(clippy::cast_precision_loss)]
+            let back_sec = (shift.unsigned_abs() as f64 / fps_f) * playback_rate.as_f64();
+            if source_in.as_seconds_f64() + 1e-6 < back_sec {
                 skipped_protected.push(format!("{}:{}", prev.id, next.id));
                 continue;
             }
-
-            let Some(nearest_beat) = args
-                .beats
-                .iter()
-                .map(|b| b.frame_index)
-                .min_by_key(|&bf| bf.abs_diff(prev_end))
-            else {
-                continue;
-            };
-            let abs_diff = nearest_beat.abs_diff(prev_end);
-            if abs_diff == 0 || abs_diff > max_shift {
+        }
+        if shift > 0
+            && let ClipKind::Video {
+                asset_id: vid_asset_id,
+                source_in,
+                playback_rate,
+                ..
+            } = &prev.kind
+            && let Some(asset) = doc.assets.iter().find(|a| a.id == *vid_asset_id)
+            && let crate::timeline::document::AssetKind::Video {
+                source_duration, ..
+            } = asset.kind
+        {
+            let fps_f = doc.fps.as_f64().max(1.0);
+            // フレーム数→秒の換算（通常動画長範囲内）
+            #[allow(clippy::cast_precision_loss)]
+            let new_prev_sec = prev_new_dur as f64 / fps_f;
+            let needed_end = source_in.as_seconds_f64() + new_prev_sec * playback_rate.as_f64();
+            if needed_end > source_duration.as_seconds_f64() + 1e-6 {
+                skipped_protected.push(format!("{}:{}", prev.id, next.id));
                 continue;
             }
+        }
 
-            let shift =
-                i64::try_from(nearest_beat).unwrap_or(0) - i64::try_from(prev_end).unwrap_or(0);
-            let prev_new_dur = i64::try_from(prev.duration.get()).unwrap_or(0) + shift;
-            let next_new_dur = i64::try_from(next.duration.get()).unwrap_or(0) - shift;
-            let min_i64 = i64::try_from(min_frames).unwrap_or(1);
-            if prev_new_dur < min_i64 || next_new_dur < min_i64 {
-                continue;
-            }
+        let prev_ref =
+            ClipRef::Id(ClipId::new(prev.id.as_str().to_owned()).map_err(|e| e.to_string())?);
+        let next_ref =
+            ClipRef::Id(ClipId::new(next.id.as_str().to_owned()).map_err(|e| e.to_string())?);
 
-            let prev_ref =
-                ClipRef::Id(ClipId::new(prev.id.as_str().to_owned()).map_err(|e| e.to_string())?);
-            let next_ref =
-                ClipRef::Id(ClipId::new(next.id.as_str().to_owned()).map_err(|e| e.to_string())?);
-
-            if shift < 0 {
-                // 左シフト: 左クリップ末尾を先に縮めてから右クリップを左へ伸ばす
-                commands.push(EditCommand::TrimRight {
-                    clip_id: prev_ref,
-                    delta_frames: -shift,
-                });
-                commands.push(EditCommand::TrimLeft {
-                    clip_id: next_ref,
-                    delta_frames: shift,
-                });
-            } else {
-                // 右シフト: 右クリップ先頭を先に縮めてから左クリップを右へ伸ばす
-                commands.push(EditCommand::TrimLeft {
-                    clip_id: next_ref,
-                    delta_frames: shift,
-                });
-                commands.push(EditCommand::TrimRight {
-                    clip_id: prev_ref,
-                    delta_frames: -shift,
-                });
-            }
-
-            adjustments.push(CutAdjustment {
-                prev_clip_id: prev.id.as_str().to_owned(),
-                next_clip_id: next.id.as_str().to_owned(),
-                original_cut_frame: prev_end,
-                aligned_cut_frame: nearest_beat,
-                shift_frames: shift,
+        if shift < 0 {
+            // 左シフト: 左クリップ末尾を先に縮めてから右クリップを左へ伸ばす
+            commands.push(EditCommand::TrimRight {
+                clip_id: prev_ref,
+                delta_frames: -shift,
+            });
+            commands.push(EditCommand::TrimLeft {
+                clip_id: next_ref,
+                delta_frames: shift,
+            });
+        } else {
+            // 右シフト: 右クリップ先頭を先に縮めてから左クリップを右へ伸ばす
+            commands.push(EditCommand::TrimLeft {
+                clip_id: next_ref,
+                delta_frames: shift,
+            });
+            commands.push(EditCommand::TrimRight {
+                clip_id: prev_ref,
+                delta_frames: -shift,
             });
         }
+
+        // 後続の連続境界判定のため、更新後 (start, dur) を追跡する
+        if let Ok(updated_prev_dur) = u64::try_from(prev_new_dur) {
+            clip_state.insert(prev.id.as_str(), (prev_start, updated_prev_dur));
+        }
+        if let Ok(updated_next_dur) = u64::try_from(next_new_dur) {
+            clip_state.insert(next.id.as_str(), (nearest_beat, updated_next_dur));
+        }
+
+        adjustments.push(CutAdjustment {
+            prev_clip_id: prev.id.as_str().to_owned(),
+            next_clip_id: next.id.as_str().to_owned(),
+            original_cut_frame: prev_end,
+            aligned_cut_frame: nearest_beat,
+            shift_frames: shift,
+        });
     }
 
     Ok(CutAlignmentResult {
@@ -620,10 +794,18 @@ pub fn build_audio_ducking_command(
     };
 
     let base_gain = args.base_gain_db.unwrap_or(existing_gain);
-    let ducked_gain = (base_gain - args.duck_attenuation_db).max(-60.0);
+    if !base_gain.is_finite() {
+        return Err("base_gain_db must be finite".to_owned());
+    }
+    // 低音量 BGM（例: -70dB）で減衰後に逆ブーストしないよう base_gain を上限にクランプ
+    let ducked_gain = (base_gain - args.duck_attenuation_db)
+        .min(base_gain)
+        .max(-96.0);
     let clip_start = clip.timeline_start.get();
     let clip_end = clip_start.saturating_add(clip.duration.get());
     let clip_last_local = clip.duration.get().saturating_sub(1);
+    let eff_start = clip.effect_offset_frames;
+    let eff_last = clip.effect_bounds().1;
     let merge_gap = args.fade_in_frames.saturating_add(args.fade_out_frames);
 
     // クリップ範囲内へクランプし、フェード長より近い発話区間を統合する
@@ -633,7 +815,7 @@ pub fn build_audio_ducking_command(
         .filter_map(|iv| {
             let s = iv.start_frame.max(clip_start);
             let e = iv.end_frame.min(clip_end);
-            (s < e).then_some((s - clip_start, e - clip_start))
+            (s < e).then_some((s - clip_start, (e - clip_start).min(clip_last_local)))
         })
         .collect();
     clipped.sort_unstable();
@@ -649,20 +831,27 @@ pub fn build_audio_ducking_command(
         }
     }
 
+    let to_eff_i64 = |local: u64| -> i64 {
+        let local_i = i64::try_from(local).unwrap_or(0);
+        eff_start.saturating_add(local_i).min(eff_last)
+    };
+    let eff_start_i = to_eff_i64(0);
+    let eff_last_i = eff_last;
+
     let mut keyframes = Vec::new();
     if merged.is_empty() {
-        keyframes.push(Keyframe::new(0, base_gain));
+        keyframes.push(Keyframe::new(eff_start_i, base_gain));
     } else {
         for &(s, e) in &merged {
             let pre = s.saturating_sub(args.fade_in_frames);
             let post = e.saturating_add(args.fade_out_frames).min(clip_last_local);
-            let pre_i = i64::try_from(pre).unwrap_or(0);
-            let s_i = i64::try_from(s).unwrap_or(0);
-            let e_i = i64::try_from(e).unwrap_or(0);
-            let post_i = i64::try_from(post).unwrap_or(0);
+            let pre_i = to_eff_i64(pre);
+            let s_i = to_eff_i64(s);
+            let e_i = to_eff_i64(e);
+            let post_i = to_eff_i64(post);
 
             if keyframes.is_empty() && pre > 0 {
-                keyframes.push(Keyframe::new(0, base_gain));
+                keyframes.push(Keyframe::new(eff_start_i, base_gain));
             }
             if pre_i < s_i {
                 keyframes.push(Keyframe::with_easing(
@@ -670,22 +859,52 @@ pub fn build_audio_ducking_command(
                     base_gain,
                     EasingCurve::EaseInOut,
                 ));
+            } else if s > 0 {
+                // fade_in == 0 のとき直前フレームに base_gain ホールドを置いて全体減衰を防ぐ
+                let hold_i = to_eff_i64(s - 1);
+                if keyframes
+                    .last()
+                    .is_none_or(|kf: &Keyframe| kf.frame < hold_i)
+                {
+                    keyframes.push(Keyframe::new(hold_i, base_gain));
+                }
             }
             keyframes.push(Keyframe::new(s_i, ducked_gain));
-            if e_i > s_i {
-                keyframes.push(Keyframe::with_easing(
-                    e_i,
-                    ducked_gain,
-                    EasingCurve::EaseInOut,
-                ));
-            }
             if post_i > e_i {
+                if e_i > s_i {
+                    keyframes.push(Keyframe::with_easing(
+                        e_i,
+                        ducked_gain,
+                        EasingCurve::EaseInOut,
+                    ));
+                }
                 keyframes.push(Keyframe::new(post_i, base_gain));
+            } else if e < clip_last_local {
+                // fade_out == 0 のとき発話終端（半開区間 [s, e)）で減衰維持→e で即復帰
+                if e > s {
+                    let hold_duck = to_eff_i64(e.saturating_sub(1));
+                    if hold_duck > s_i
+                        && keyframes
+                            .last()
+                            .is_none_or(|kf: &Keyframe| kf.frame < hold_duck)
+                    {
+                        keyframes.push(Keyframe::new(hold_duck, ducked_gain));
+                    }
+                    if e_i > hold_duck {
+                        keyframes.push(Keyframe::new(e_i, base_gain));
+                    }
+                } else {
+                    let resume_i = to_eff_i64((e + 1).min(clip_last_local));
+                    if resume_i > e_i {
+                        keyframes.push(Keyframe::new(resume_i, base_gain));
+                    }
+                }
+            } else if e_i > s_i {
+                keyframes.push(Keyframe::new(e_i, ducked_gain));
             }
         }
-        let last_i = i64::try_from(clip_last_local).unwrap_or(0);
-        if keyframes.last().is_some_and(|kf| kf.frame < last_i) {
-            keyframes.push(Keyframe::new(last_i, base_gain));
+        if keyframes.last().is_some_and(|kf| kf.frame < eff_last_i) {
+            keyframes.push(Keyframe::new(eff_last_i, base_gain));
         }
     }
 
@@ -726,9 +945,10 @@ pub fn execute_analyze_audio_beats(
 ) -> Result<Value, String> {
     let parsed: AnalyzeAudioBeatsArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid analyze_audio_beats arguments: {e}"))?;
-    let report = analyze_audio_beats_from_doc(
+    let report = analyze_audio_beats_from_doc_in_project(
         ctx.sandbox.draft_document(),
         Some(ctx.folder_scope),
+        ctx.project_dir,
         &parsed,
     )?;
     serde_json::to_value(report).map_err(|e| e.to_string())
@@ -745,32 +965,37 @@ pub fn execute_align_cuts_to_beats(
 ) -> Result<Value, String> {
     let parsed: AlignCutsToBeatsArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid align_cuts_to_beats arguments: {e}"))?;
-    ctx.sandbox
-        .check_expected_revision(parsed.expected_draft_revision)?;
     let fp = serde_json::to_string(args).map_err(|e| e.to_string())?;
-    if let Some(replayed) = ctx
-        .sandbox
-        .check_or_replay_operation(parsed.operation_id.as_deref(), &fp)?
-    {
+    if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
+        "align_cuts_to_beats",
+        parsed.operation_id.as_deref(),
+        &fp,
+    )? {
         return Ok(replayed);
     }
+    ctx.sandbox
+        .check_expected_revision(parsed.expected_draft_revision)?;
 
     let plan =
         plan_cut_alignment_to_beats(ctx.sandbox.draft_document(), ctx.confirmed_brief, &parsed)?;
-    if let EditCommand::Batch { ref commands } = plan.command
-        && !commands.is_empty()
-    {
+    let has_commands =
+        matches!(plan.command, EditCommand::Batch { ref commands } if !commands.is_empty());
+    if has_commands {
         ctx.sandbox.apply_command_atomic(plan.command)?;
     }
 
     let out = json!({
-        "applied_to_draft": true,
+        "applied_to_draft": has_commands,
         "draft_revision": ctx.sandbox.draft_revision(),
         "adjustments": plan.adjustments,
         "skipped_protected": plan.skipped_protected,
     });
-    ctx.sandbox
-        .record_operation(parsed.operation_id.as_deref(), fp, out.clone());
+    ctx.sandbox.record_operation(
+        "align_cuts_to_beats",
+        parsed.operation_id.as_deref(),
+        fp,
+        out.clone(),
+    );
     Ok(out)
 }
 
@@ -785,15 +1010,16 @@ pub fn execute_apply_audio_ducking(
 ) -> Result<Value, String> {
     let parsed: ApplyAudioDuckingArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid apply_audio_ducking arguments: {e}"))?;
-    ctx.sandbox
-        .check_expected_revision(parsed.expected_draft_revision)?;
     let fp = serde_json::to_string(args).map_err(|e| e.to_string())?;
-    if let Some(replayed) = ctx
-        .sandbox
-        .check_or_replay_operation(parsed.operation_id.as_deref(), &fp)?
-    {
+    if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
+        "apply_audio_ducking",
+        parsed.operation_id.as_deref(),
+        &fp,
+    )? {
         return Ok(replayed);
     }
+    ctx.sandbox
+        .check_expected_revision(parsed.expected_draft_revision)?;
 
     let res = build_audio_ducking_command(ctx.sandbox.draft_document(), &parsed)?;
     ctx.sandbox.apply_command_atomic(res.command)?;
@@ -808,8 +1034,12 @@ pub fn execute_apply_audio_ducking(
         "ducked_gain_db": res.ducked_gain_db,
         "peak_warning": res.peak_warning,
     });
-    ctx.sandbox
-        .record_operation(parsed.operation_id.as_deref(), fp, out.clone());
+    ctx.sandbox.record_operation(
+        "apply_audio_ducking",
+        parsed.operation_id.as_deref(),
+        fp,
+        out.clone(),
+    );
     Ok(out)
 }
 
@@ -853,5 +1083,127 @@ mod tests {
         assert_eq!(report.beats.len(), 0);
         assert_eq!(report.confidence, 0.0);
         assert!(report.bpm.is_none());
+    }
+
+    #[test]
+    fn handles_zero_rate_nan_and_antiphase_stereo_pcm() {
+        let bad = DecodedAudioPcm {
+            sample_rate: 0,
+            channels: 2,
+            interleaved: vec![0.5; 100],
+        };
+        let bad_report = analyze_audio_beats_from_pcm("a_zero", &bad, 30, 1, 0.25);
+        assert_eq!(bad_report.confidence, 0.0);
+        assert_eq!(bad_report.beats.len(), 0);
+
+        // 逆相ステレオ (+0.9, -0.9) と NaN 混入でもピークが過小評価／NaN 汚染されない
+        let mut antiphase = Vec::with_capacity(4800 * 2);
+        for i in 0..4800_usize {
+            let v = if i == 100 { f32::NAN } else { 0.9_f32 };
+            antiphase.push(v);
+            antiphase.push(-v);
+        }
+        let pcm = DecodedAudioPcm {
+            sample_rate: 48_000,
+            channels: 2,
+            interleaved: antiphase,
+        };
+        let report = analyze_audio_beats_from_pcm("a_anti", &pcm, 30, 1, 0.25);
+        assert!(report.peak_db.is_finite());
+        assert!(report.rms_db.is_finite());
+        assert!(
+            report.peak_db > -2.0,
+            "expected near 0 dBFS, got {}",
+            report.peak_db
+        );
+    }
+
+    #[test]
+    fn ducking_respects_effect_offset_zero_fade_and_low_base_gain() -> Result<(), String> {
+        use crate::core::ids::{AssetId, LayerId};
+        use crate::core::time::{FrameCount, FrameIndex, RationalDuration};
+        use crate::timeline::document::{Asset, AssetKind, AssetPath, AudioProperties, Layer};
+
+        let mut doc = ProjectDocument::new("duck_test");
+        let asset_id = AssetId::new("a_bgm").map_err(|e| e.to_string())?;
+        doc.assets.push(Asset {
+            id: asset_id.clone(),
+            name: "bgm.wav".to_owned(),
+            path: AssetPath::from_absolute("bgm.wav"),
+            kind: AssetKind::Audio {
+                source_duration: RationalDuration::from_millis(60_000),
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            status: crate::timeline::document::AssetStatus::Available,
+        });
+        let bgm_clip_id = ClipId::new("c_bgm").map_err(|e| e.to_string())?;
+        doc.layers.push(Layer {
+            id: LayerId::new("l_bgm").map_err(|e| e.to_string())?,
+            name: "BGM".to_owned(),
+            visible: true,
+            muted: false,
+            locked: false,
+            clips: vec![Clip {
+                id: bgm_clip_id,
+                name: "BGM".to_owned(),
+                timeline_start: FrameIndex::new(0),
+                duration: FrameCount::new(300).map_err(|e| e.to_string())?,
+                effect_offset_frames: 300,
+                effect_duration_frames: None,
+                midpoints: Vec::new(),
+                kind: ClipKind::Audio {
+                    asset_id,
+                    source_in: RationalDuration::ZERO,
+                    playback_rate: crate::core::time::PlaybackRate::new(1, 1)
+                        .map_err(|e| e.to_string())?,
+                    preserve_pitch: true,
+                    audio: AudioProperties::default(),
+                },
+            }],
+        });
+
+        let res = build_audio_ducking_command(
+            &doc,
+            &ApplyAudioDuckingArgs {
+                bgm_clip_id: "c_bgm".to_owned(),
+                speech_intervals: vec![SpeechInterval {
+                    start_frame: 100,
+                    end_frame: 150,
+                }],
+                base_gain_db: Some(-70.0),
+                duck_attenuation_db: 8.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                expected_draft_revision: None,
+                operation_id: None,
+            },
+        )?;
+        // -70 dB から 8 dB 減衰しても -60 dB へ逆ブーストしない
+        assert!((res.ducked_gain_db - (-78.0)).abs() < 1e-6);
+        let EditCommand::SetParameter {
+            value: ParameterValue::Animated { param },
+            ..
+        } = res.command
+        else {
+            return Err("expected animated parameter".to_owned());
+        };
+        let fps = doc.fps;
+        let eval_at = |local: u64| -> Result<f64, String> {
+            let ctx = crate::core::animation::EvaluationContext {
+                local_frame: local,
+                effect_offset_frames: 300,
+                effect_duration_frames: FrameCount::new(300).map_err(|e| e.to_string())?,
+                fps,
+            };
+            param.evaluate(ctx).map_err(|e| e.to_string())
+        };
+        // 非発話区間は -70 dB を維持、発話区間は -78 dB
+        assert!((eval_at(50)? - (-70.0)).abs() < 1e-6);
+        assert!((eval_at(99)? - (-70.0)).abs() < 1e-6);
+        assert!((eval_at(100)? - (-78.0)).abs() < 1e-6);
+        assert!((eval_at(125)? - (-78.0)).abs() < 1e-6);
+        assert!((eval_at(150)? - (-70.0)).abs() < 1e-6);
+        Ok(())
     }
 }

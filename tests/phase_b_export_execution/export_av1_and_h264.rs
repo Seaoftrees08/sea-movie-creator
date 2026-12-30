@@ -289,6 +289,7 @@ fn build_clips_batch(
                         text_color: RgbaColor::WHITE,
                         outline_color: RgbaColor::BLACK,
                         outline_width: 2.0,
+                        max_width_px: None,
                         alignment: TextAlignment::Center,
                         visual: VisualProperties::default(),
                     }),

@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use crate::ai::creative_brief::{AssetRule, CreativeBrief};
 use crate::ai::media_inspector::AllowedFolderScope;
 use crate::ai::toolbox::ToolExecutionContext;
-use crate::media::decoder::VideoFrameBuffer;
-use crate::media::image_loader::load_image_file;
+use crate::media::decoder::{FramePixelFormat, VideoFrameBuffer};
+use crate::media::image_loader::{inspect_image_file, load_image_file};
 use crate::media::visual_properties::VisualProperties;
 use crate::timeline::document::{AssetKind, ProjectDocument};
+use crate::timeline::serialization::resolve_existing_asset_path;
 
 const GRID_DIM: usize = 16;
 
@@ -174,27 +175,34 @@ pub struct FindSimilarAssetsArgs {
     pub max_hamming_distance: u32,
 }
 
-fn pixel_luma(buf: &VideoFrameBuffer, px: usize, py: usize) -> f64 {
+fn pixel_rgba(buf: &VideoFrameBuffer, px: usize, py: usize) -> (u8, u8, u8, u8) {
     let width = buf.width as usize;
     let idx = (py * width + px) * 4;
-    if idx + 2 >= buf.data.len() {
+    if idx + 3 >= buf.data.len() {
+        return (0, 0, 0, 0);
+    }
+    let a = buf.data[idx + 3];
+    match buf.format {
+        FramePixelFormat::Rgba8 => (buf.data[idx], buf.data[idx + 1], buf.data[idx + 2], a),
+        FramePixelFormat::Bgra8 => (buf.data[idx + 2], buf.data[idx + 1], buf.data[idx], a),
+    }
+}
+
+fn pixel_luma(buf: &VideoFrameBuffer, px: usize, py: usize) -> f64 {
+    let (red, green, blue, alpha) = pixel_rgba(buf, px, py);
+    if alpha == 0 {
         return 0.0;
     }
-    let blue = f64::from(buf.data[idx]);
-    let green = f64::from(buf.data[idx + 1]);
-    let red = f64::from(buf.data[idx + 2]);
-    (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.0
+    let a_scale = f64::from(alpha) / 255.0;
+    ((0.2126 * f64::from(red) + 0.7152 * f64::from(green) + 0.0722 * f64::from(blue)) / 255.0)
+        * a_scale
 }
 
 fn pixel_skin_weight(buf: &VideoFrameBuffer, px: usize, py: usize) -> f64 {
-    let width = buf.width as usize;
-    let idx = (py * width + px) * 4;
-    if idx + 2 >= buf.data.len() {
+    let (red, green, blue, alpha) = pixel_rgba(buf, px, py);
+    if alpha < 128 {
         return 0.0;
     }
-    let blue = buf.data[idx];
-    let green = buf.data[idx + 1];
-    let red = buf.data[idx + 2];
     if red > 95
         && green > 40
         && blue > 20
@@ -208,7 +216,7 @@ fn pixel_skin_weight(buf: &VideoFrameBuffer, px: usize, py: usize) -> f64 {
     }
 }
 
-/// BGRA8 画像バッファから構図・余白スコア・保護領域候補・推奨アンカーを算出する。
+/// 画像バッファから構図・余白スコア・保護領域候補・推奨アンカーを算出する。
 #[must_use]
 // 16x16 グリッドの輝度・勾配・肌色重み・4辺余白・保護領域矩形を1パス集計するため許容
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
@@ -219,8 +227,32 @@ pub fn analyze_image_buffer(
     confidence_threshold: f64,
 ) -> ImageCompositionFact {
     let asset_id = asset_id.into();
-    let width = buf.width.max(1);
-    let height = buf.height.max(1);
+    if buf.width == 0 || buf.height == 0 || buf.data.is_empty() {
+        return ImageCompositionFact {
+            asset_id,
+            asset_version,
+            width: 0,
+            height: 0,
+            aspect_ratio: 0.0,
+            source: AssetAnalysisSource::Unanalyzed,
+            confidence: 0.0,
+            sharpness_score: 0.0,
+            brightness_mean: 0.0,
+            protected_regions: Vec::new(),
+            recommended_anchor_x: 0.0,
+            recommended_anchor_y: 0.0,
+            margin_scores: MarginScores {
+                top: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+                right: 0.0,
+            },
+            analyzed: false,
+            failure_reason: Some("empty image buffer".to_owned()),
+        };
+    }
+    let width = buf.width;
+    let height = buf.height;
     let aspect_ratio = f64::from(width) / f64::from(height);
     let mut cell_energy = [0.0_f64; GRID_DIM * GRID_DIM];
     let mut cell_counts = [0_usize; GRID_DIM * GRID_DIM];
@@ -376,9 +408,30 @@ pub fn analyze_image_buffer(
     }
 }
 
-/// 始点・中間点・終点のモーション評価で保護領域が画面外へ見切れないか検査する。
+fn fallback_anchor_from_regions(regions: &[NormalizedRect]) -> (f64, f64) {
+    if regions.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut weight = 0.0_f64;
+    for r in regions {
+        let area = (r.width.max(0.0) * r.height.max(0.0)).max(1e-6);
+        sum_x += (r.x + r.width * 0.5) * area;
+        sum_y += (r.y + r.height * 0.5) * area;
+        weight += area;
+    }
+    if weight <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let cx = (sum_x / weight - 0.5).clamp(-0.5, 0.5);
+    let cy = (sum_y / weight - 0.5).clamp(-0.5, 0.5);
+    (cx, cy)
+}
+
+/// 既定タイミング（30fps・`effect_offset_frames = 0`）でモーション中の見切れを検査する。
 #[must_use]
-// 元画像・キャンバス寸法・視覚変換・尺・保護領域を一括で受け取り3点評価するため許容
+// 元画像・キャンバス寸法・視覚変換・尺・保護領域を一括で受け取り評価するため許容
 #[allow(clippy::too_many_arguments)]
 pub fn check_subject_visibility_across_motion(
     img_w: u32,
@@ -389,39 +442,87 @@ pub fn check_subject_visibility_across_motion(
     duration_frames: u64,
     protected_regions: &[NormalizedRect],
 ) -> PanCropCheckResult {
+    let Ok(fps) = crate::core::time::FrameRate::new(30, 1) else {
+        return PanCropCheckResult {
+            clipped: false,
+            clipped_at_frames: Vec::new(),
+            safe_fallback_anchor: fallback_anchor_from_regions(protected_regions),
+        };
+    };
+    check_subject_visibility_across_motion_with_timing(
+        img_w,
+        img_h,
+        canvas_w,
+        canvas_h,
+        visual,
+        duration_frames,
+        0,
+        fps,
+        protected_regions,
+    )
+}
+
+/// `fps` と `effect_offset_frames` を考慮し、複数サンプル点で保護領域が画面外へ見切れないか検査する。
+#[must_use]
+// 元画像・キャンバス寸法・視覚変換・尺・オフセット・fps・保護領域を一括で受け取るため許容
+#[allow(clippy::too_many_arguments)]
+pub fn check_subject_visibility_across_motion_with_timing(
+    img_w: u32,
+    img_h: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    visual: &VisualProperties,
+    duration_frames: u64,
+    effect_offset_frames: i64,
+    fps: crate::core::time::FrameRate,
+    protected_regions: &[NormalizedRect],
+) -> PanCropCheckResult {
+    let safe_fallback_anchor = fallback_anchor_from_regions(protected_regions);
     if protected_regions.is_empty() || duration_frames == 0 {
         return PanCropCheckResult {
             clipped: false,
             clipped_at_frames: Vec::new(),
-            safe_fallback_anchor: (0.0, 0.0),
+            safe_fallback_anchor,
         };
     }
 
     let half_canvas_w = f64::from(canvas_w.max(1)) * 0.5;
     let half_canvas_h = f64::from(canvas_h.max(1)) * 0.5;
 
-    let sample_frames = [
-        0_u64,
-        duration_frames / 2,
-        duration_frames.saturating_sub(1),
-    ];
-    let mut clipped_at_frames = Vec::new();
-    let total_f = duration_frames.saturating_sub(1).max(1);
+    // 中間キーフレームの見切れを逃さないよう、最大 17 点の等間隔サンプルで評価する
+    let last_frame = duration_frames.saturating_sub(1);
+    let sample_steps = last_frame.min(16);
+    let mut sample_frames = Vec::with_capacity(usize::try_from(sample_steps + 1).unwrap_or(17));
+    if sample_steps == 0 {
+        sample_frames.push(0);
+    } else {
+        for i in 0..=sample_steps {
+            let f = (last_frame * i) / sample_steps;
+            if sample_frames.last().copied() != Some(f) {
+                sample_frames.push(f);
+            }
+        }
+    }
 
-    for frame in sample_frames {
-        let (Ok(duration_fc), Ok(fps_rate)) = (
-            crate::core::time::FrameCount::new(total_f),
-            crate::core::time::FrameRate::new(30, 1),
-        ) else {
-            continue;
+    let Ok(duration_fc) = crate::core::time::FrameCount::new(duration_frames) else {
+        return PanCropCheckResult {
+            clipped: true,
+            clipped_at_frames: vec![0],
+            safe_fallback_anchor,
         };
+    };
+
+    let mut clipped_at_frames = Vec::new();
+    for frame in sample_frames {
         let ctx = crate::core::animation::EvaluationContext {
             local_frame: frame,
-            effect_offset_frames: 0,
+            effect_offset_frames,
             effect_duration_frames: duration_fc,
-            fps: fps_rate,
+            fps,
         };
         let Ok(eval) = visual.evaluate(ctx) else {
+            // 評価エラーは安全側（見切れ扱い）へ倒す
+            clipped_at_frames.push(frame);
             continue;
         };
 
@@ -434,7 +535,9 @@ pub fn check_subject_visibility_across_motion(
 
             for (lx, ly) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
                 let (px, py) = eval.matrix.transform_point(lx, ly);
-                if px < -half_canvas_w - 0.5
+                if !px.is_finite()
+                    || !py.is_finite()
+                    || px < -half_canvas_w - 0.5
                     || px > half_canvas_w + 0.5
                     || py < -half_canvas_h - 0.5
                     || py > half_canvas_h + 0.5
@@ -455,24 +558,36 @@ pub fn check_subject_visibility_across_motion(
     PanCropCheckResult {
         clipped: !clipped_at_frames.is_empty(),
         clipped_at_frames,
-        safe_fallback_anchor: (0.0, 0.0),
+        safe_fallback_anchor,
     }
 }
 
-/// 9x8 グレースケール水平勾配に基づく決定論的 64bit dHash を計算する。
+/// 9x8 エリア平均グレースケール水平勾配に基づく決定論的 64bit dHash を計算する。
 #[must_use]
-// 9x8 サンプリング座標の usize/u32 変換のため許容
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+// 9x8 ブロック平均の件数→f64 変換のため許容
+#[allow(clippy::cast_precision_loss)]
 pub fn compute_dhash64(buf: &VideoFrameBuffer) -> u64 {
-    if buf.width == 0 || buf.height == 0 {
+    if buf.width == 0 || buf.height == 0 || buf.data.is_empty() {
         return 0;
     }
+    let w = buf.width as usize;
+    let h = buf.height as usize;
     let mut grid = [0.0_f64; 9 * 8];
     for gy in 0..8_usize {
-        let sy = (gy * buf.height as usize / 8).min(buf.height as usize - 1);
+        let y0 = gy * h / 8;
+        let y1 = ((gy + 1) * h / 8).max(y0 + 1).min(h);
         for gx in 0..9_usize {
-            let sx = (gx * buf.width as usize / 9).min(buf.width as usize - 1);
-            grid[gy * 9 + gx] = pixel_luma(buf, sx, sy);
+            let x0 = gx * w / 9;
+            let x1 = ((gx + 1) * w / 9).max(x0 + 1).min(w);
+            let mut sum = 0.0_f64;
+            let mut count = 0_usize;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    sum += pixel_luma(buf, px, py);
+                    count += 1;
+                }
+            }
+            grid[gy * 9 + gx] = if count > 0 { sum / count as f64 } else { 0.0 };
         }
     }
     let mut hash = 0_u64;
@@ -496,7 +611,8 @@ fn is_required_asset(doc: &ProjectDocument, brief: Option<&CreativeBrief>, asset
         return false;
     };
     let abs = asset.path.absolute.as_deref().unwrap_or("");
-    let label = format!("{} {} {abs}", asset.id, asset.name).to_ascii_lowercase();
+    let rel = asset.path.relative.as_deref().unwrap_or("");
+    let label = format!("{} {} {abs} {rel}", asset.id, asset.name).to_ascii_lowercase();
 
     let must_match = brief.asset_constraints.iter().any(|c| {
         c.rule == AssetRule::MustInclude && {
@@ -515,7 +631,14 @@ fn is_required_asset(doc: &ProjectDocument, brief: Option<&CreativeBrief>, asset
 
 fn select_image_asset_ids(doc: &ProjectDocument, requested: &[String]) -> Vec<String> {
     if !requested.is_empty() {
-        return requested.to_vec();
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(requested.len());
+        for id in requested {
+            if seen.insert(id.clone()) {
+                deduped.push(id.clone());
+            }
+        }
+        return deduped;
     }
     doc.assets
         .iter()
@@ -528,28 +651,38 @@ fn load_doc_image(
     doc: &ProjectDocument,
     asset_id: &str,
     scope: Option<&AllowedFolderScope>,
-) -> Result<VideoFrameBuffer, String> {
+    project_dir: Option<&Path>,
+) -> Result<(u32, u32, VideoFrameBuffer), String> {
     let asset = doc
         .assets
         .iter()
         .find(|a| a.id.as_str() == asset_id)
         .ok_or_else(|| format!("asset `{asset_id}` not found in document"))?;
-    let raw_path = asset
-        .path
-        .absolute
-        .as_deref()
-        .ok_or_else(|| format!("asset `{asset_id}` has no absolute path"))?;
-    let path = Path::new(raw_path);
+    let resolved = resolve_existing_asset_path(&asset.path, project_dir).ok_or_else(|| {
+        let fallback = asset
+            .path
+            .absolute
+            .as_deref()
+            .or(asset.path.relative.as_deref())
+            .unwrap_or("");
+        format!("asset `{asset_id}` file not found: {fallback}")
+    })?;
     let safe_path = if let Some(guard) = scope {
         guard
-            .validate_path(path)
+            .validate_path(&resolved)
             .map_err(|e| format!("access denied: {e}"))?
-    } else if path.is_file() {
-        path.to_path_buf()
+    } else if resolved.is_file() {
+        resolved
     } else {
-        return Err(format!("file not found: {raw_path}"));
+        return Err(format!("file not found: {}", resolved.display()));
     };
-    load_image_file(&safe_path, Some(640)).map_err(|e| format!("image decode failed: {e}"))
+    let buf =
+        load_image_file(&safe_path, Some(640)).map_err(|e| format!("image decode failed: {e}"))?;
+    let (orig_w, orig_h) = match inspect_image_file(&safe_path) {
+        Ok(info) if info.width > 0 && info.height > 0 => (info.width, info.height),
+        _ => (buf.width, buf.height),
+    };
+    Ok((orig_w, orig_h, buf))
 }
 
 /// 類似画像グルーピングを実行し、必須素材を保護しつつ未解析画像を個別に記録する。
@@ -560,13 +693,31 @@ pub fn find_similar_assets_for_doc(
     confirmed_brief: Option<&CreativeBrief>,
     args: &FindSimilarAssetsArgs,
 ) -> SimilarityReport {
+    find_similar_assets_for_doc_in_project(doc, scope, None, confirmed_brief, args)
+}
+
+/// プロジェクトルートを考慮して相対パスも解決しながら類似画像グルーピングを実行する。
+#[must_use]
+pub fn find_similar_assets_for_doc_in_project(
+    doc: &ProjectDocument,
+    scope: Option<&AllowedFolderScope>,
+    project_dir: Option<&Path>,
+    confirmed_brief: Option<&CreativeBrief>,
+    args: &FindSimilarAssetsArgs,
+) -> SimilarityReport {
     let target_ids = select_image_asset_ids(doc, &args.asset_ids);
     let mut hashed: Vec<(String, u64)> = Vec::new();
     let mut unanalyzed_assets = Vec::new();
 
     for aid in target_ids {
-        match load_doc_image(doc, &aid, scope) {
-            Ok(buf) => hashed.push((aid, compute_dhash64(&buf))),
+        match load_doc_image(doc, &aid, scope, project_dir) {
+            Ok((_ow, _oh, buf)) if buf.width > 0 && buf.height > 0 => {
+                hashed.push((aid, compute_dhash64(&buf)));
+            }
+            Ok(_) => unanalyzed_assets.push(UnanalyzedAssetEntry {
+                asset_id: aid,
+                reason: "empty image buffer".to_owned(),
+            }),
             Err(reason) => unanalyzed_assets.push(UnanalyzedAssetEntry {
                 asset_id: aid,
                 reason,
@@ -658,18 +809,21 @@ pub fn execute_analyze_image_composition(
         };
 
     let doc = ctx.sandbox.draft_document();
+    let scope_guard = Some(ctx.folder_scope);
+    let project_dir = ctx.project_dir;
     let target_ids = select_image_asset_ids(doc, &parsed.asset_ids);
     let mut facts = Vec::with_capacity(target_ids.len());
 
     for aid in target_ids {
-        match load_doc_image(doc, &aid, Some(ctx.folder_scope)) {
-            Ok(buf) => {
-                facts.push(analyze_image_buffer(
-                    aid,
-                    1,
-                    &buf,
-                    parsed.confidence_threshold,
-                ));
+        match load_doc_image(doc, &aid, scope_guard, project_dir) {
+            Ok((orig_w, orig_h, buf)) => {
+                let mut fact = analyze_image_buffer(aid, 1, &buf, parsed.confidence_threshold);
+                if fact.analyzed && orig_w > 0 && orig_h > 0 {
+                    fact.width = orig_w;
+                    fact.height = orig_h;
+                    fact.aspect_ratio = f64::from(orig_w) / f64::from(orig_h);
+                }
+                facts.push(fact);
             }
             Err(reason) => {
                 facts.push(ImageCompositionFact {
@@ -718,9 +872,10 @@ pub fn execute_find_similar_assets(
                 .map_err(|e| format!("invalid find_similar_assets arguments: {e}"))?
         };
 
-    let report = find_similar_assets_for_doc(
+    let report = find_similar_assets_for_doc_in_project(
         ctx.sandbox.draft_document(),
         Some(ctx.folder_scope),
+        ctx.project_dir,
         ctx.confirmed_brief,
         &parsed,
     );
@@ -792,5 +947,68 @@ mod tests {
             }],
         );
         assert!(clip_check.clipped);
+    }
+
+    #[test]
+    fn handles_empty_buffer_rgba8_and_short_motion_timing() -> Result<(), String> {
+        let empty = VideoFrameBuffer {
+            width: 0,
+            height: 0,
+            format: FramePixelFormat::Rgba8,
+            data: Vec::new(),
+        };
+        let empty_fact = analyze_image_buffer("a_empty", 1, &empty, 0.35);
+        assert!(!empty_fact.analyzed);
+        assert_eq!(empty_fact.source, AssetAnalysisSource::Unanalyzed);
+
+        // Rgba8 透過バッファでは透明画素が輝度・肌色に誤寄与しない
+        let mut rgba = VideoFrameBuffer {
+            width: 16,
+            height: 16,
+            format: FramePixelFormat::Rgba8,
+            data: vec![0_u8; 16 * 16 * 4],
+        };
+        for px in rgba.data.as_chunks_mut::<4>().0 {
+            px[0] = 220;
+            px[1] = 140;
+            px[2] = 100;
+            px[3] = 0;
+        }
+        let rgba_fact = analyze_image_buffer("a_rgba_trans", 1, &rgba, 0.25);
+        assert!(rgba_fact.analyzed);
+        assert_eq!(rgba_fact.brightness_mean, 0.0);
+
+        // duration_frames == 2 と effect_offset_frames > 0 でも off-by-one なく評価できる
+        let fps = crate::core::time::FrameRate::new(24, 1).map_err(|e| e.to_string())?;
+        let vis = VisualProperties {
+            x: AnimatedParameter::Keyframes {
+                keyframes: vec![
+                    crate::core::animation::Keyframe::new(10, 0.0),
+                    crate::core::animation::Keyframe::new(11, 200.0),
+                ],
+                extrapolation: crate::core::animation::ExtrapolationMode::Clamp,
+            },
+            ..VisualProperties::default()
+        };
+        let res = check_subject_visibility_across_motion_with_timing(
+            160,
+            90,
+            160,
+            90,
+            &vis,
+            2,
+            10,
+            fps,
+            &[NormalizedRect {
+                x: 0.7,
+                y: 0.3,
+                width: 0.2,
+                height: 0.3,
+            }],
+        );
+        assert!(res.clipped);
+        assert!(res.clipped_at_frames.contains(&1));
+        assert!(res.safe_fallback_anchor.0 > 0.0);
+        Ok(())
     }
 }

@@ -348,6 +348,9 @@ pub struct SubtitleProperties {
     /// 水平方向の揃え位置。
     #[serde(default)]
     pub alignment: TextAlignment,
+    /// 自動折り返し上限幅（論理ピクセル。省略時はキャンバス全幅）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width_px: Option<u32>,
     /// 字幕全体の位置・拡大率・回転・不透明度などの共通視覚プロパティ。
     #[serde(default)]
     pub visual: VisualProperties,
@@ -365,6 +368,7 @@ impl SubtitleProperties {
             outline_color: default_outline_color(),
             outline_width: default_outline_width(),
             alignment: TextAlignment::Center,
+            max_width_px: None,
             visual: VisualProperties::default(),
         }
     }

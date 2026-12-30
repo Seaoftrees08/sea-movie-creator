@@ -39,6 +39,7 @@ fn q8_brief_overrides_reference_and_unsaved_prefs_do_not_leak()
         preferred_color_mood: None,
         preferred_pacing: None,
         save_outside_project: false,
+        origin_project_id: Some("p1".to_owned()),
     });
     // 明示保存許可したジャンルエントリ
     store.save_entry(StylePreferenceEntry {
@@ -51,6 +52,7 @@ fn q8_brief_overrides_reference_and_unsaved_prefs_do_not_leak()
         preferred_color_mood: None,
         preferred_pacing: None,
         save_outside_project: true,
+        origin_project_id: None,
     });
     store.save_to_file(&store_path)?;
 

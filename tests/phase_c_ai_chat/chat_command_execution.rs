@@ -65,6 +65,12 @@ fn build_sample_ai_batch_json() -> Result<String, Box<dyn std::error::Error>> {
     Ok(format!("以下を提案します。\n```json\n{raw_json}\n```"))
 }
 
+fn seed_top_subtitle() -> SubtitleProperties {
+    let mut sub = SubtitleProperties::new("Base");
+    sub.visual.y = AnimatedParameter::constant(-240.0);
+    sub
+}
+
 #[test]
 fn ai_chat_dry_run_preview_approval_and_atomic_one_click_undo()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -88,7 +94,7 @@ fn ai_chat_dry_run_preview_approval_and_atomic_one_click_undo()
                     effect_offset_frames: 0,
                     effect_duration_frames: None,
                     midpoints: Vec::new(),
-                    kind: NewClipKind::Subtitle(SubtitleProperties::new("Base")),
+                    kind: NewClipKind::Subtitle(seed_top_subtitle()),
                 }),
             },
         ],

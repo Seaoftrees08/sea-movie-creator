@@ -10,15 +10,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::creative_brief::{CreativeBrief, SegmentPosition, seconds_to_frames_rational};
+use crate::ai::creative_brief::{
+    AudioPolicy, CreativeBrief, SegmentPosition, seconds_to_frames_rational,
+};
 use crate::ai::media_inspector::AllowedFolderScope;
 use crate::ai::toolbox::ToolExecutionContext;
 use crate::core::ids::{AssetId, AssetRef, ClipId, LayerId, LayerRef};
 use crate::core::time::{FrameCount, FrameIndex, PlaybackRate, RationalDuration};
-use crate::media::decoder::{BackendPreference, VideoFrameBuffer, open_video_decoder};
+use crate::media::decoder::{
+    BackendPreference, FramePixelFormat, VideoFrameBuffer, open_video_decoder,
+};
 use crate::media::visual_properties::VisualProperties;
 use crate::timeline::command::{EditCommand, NewClipKind, NewClipSpec};
 use crate::timeline::document::{AssetKind, AudioProperties, ClipKind, ProjectDocument};
+use crate::timeline::serialization::resolve_existing_asset_path;
 
 const fn default_max_sample_frames() -> usize {
     90
@@ -133,6 +138,13 @@ pub struct DetectVideoScenesArgs {
     pub scene_change_threshold: f64,
 }
 
+fn read_rgb(buf: &VideoFrameBuffer, idx: usize) -> (u8, u8, u8) {
+    match buf.format {
+        FramePixelFormat::Rgba8 => (buf.data[idx], buf.data[idx + 1], buf.data[idx + 2]),
+        FramePixelFormat::Bgra8 => (buf.data[idx + 2], buf.data[idx + 1], buf.data[idx]),
+    }
+}
+
 fn frame_diff_and_luma(a: &VideoFrameBuffer, b: &VideoFrameBuffer) -> (f64, f64) {
     let grid = 16_usize;
     if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
@@ -150,14 +162,15 @@ fn frame_diff_and_luma(a: &VideoFrameBuffer, b: &VideoFrameBuffer) -> (f64, f64)
             let aidx = (ay * a.width as usize + ax) * 4;
             let bidx = (by * b.width as usize + bx) * 4;
             if aidx + 2 < a.data.len() && bidx + 2 < b.data.len() {
-                let db = (f64::from(a.data[aidx]) - f64::from(b.data[bidx])).abs();
-                let dg = (f64::from(a.data[aidx + 1]) - f64::from(b.data[bidx + 1])).abs();
-                let dr = (f64::from(a.data[aidx + 2]) - f64::from(b.data[bidx + 2])).abs();
+                let (ar, ag, ab) = read_rgb(a, aidx);
+                let (br, bg, bb) = read_rgb(b, bidx);
+                let db = (f64::from(ab) - f64::from(bb)).abs();
+                let dg = (f64::from(ag) - f64::from(bg)).abs();
+                let dr = (f64::from(ar) - f64::from(br)).abs();
                 diff_sum += (db + dg + dr) / (3.0 * 255.0);
-                luma_sum += (0.2126 * f64::from(b.data[bidx + 2])
-                    + 0.7152 * f64::from(b.data[bidx + 1])
-                    + 0.0722 * f64::from(b.data[bidx]))
-                    / 255.0;
+                luma_sum +=
+                    (0.2126 * f64::from(br) + 0.7152 * f64::from(bg) + 0.0722 * f64::from(bb))
+                        / 255.0;
                 count += 1;
             }
         }
@@ -180,6 +193,24 @@ pub fn detect_video_scenes_from_frames(
     frames: &[(f64, &VideoFrameBuffer)],
     scene_change_threshold: f64,
 ) -> VideoSceneDetectionReport {
+    detect_video_scenes_from_frames_in_range(
+        asset_id,
+        source_duration_seconds,
+        frames,
+        scene_change_threshold,
+        None,
+    )
+}
+
+/// 解析範囲終端クランプ付きで動画シーン区間候補を検出する。
+#[must_use]
+pub fn detect_video_scenes_from_frames_in_range(
+    asset_id: impl Into<String>,
+    source_duration_seconds: f64,
+    frames: &[(f64, &VideoFrameBuffer)],
+    scene_change_threshold: f64,
+    range_end_clamp: Option<f64>,
+) -> VideoSceneDetectionReport {
     let asset_id = asset_id.into();
     if frames.is_empty() {
         return VideoSceneDetectionReport {
@@ -190,9 +221,16 @@ pub fn detect_video_scenes_from_frames(
         };
     }
 
-    let thr = scene_change_threshold.clamp(0.05, 0.9);
+    let thr = if scene_change_threshold.is_finite() {
+        scene_change_threshold.clamp(0.05, 0.9)
+    } else {
+        default_scene_threshold()
+    };
     let range_start = frames[0].0;
-    let range_end = frames[frames.len() - 1].0.max(range_start);
+    let clamped_end = range_end_clamp
+        .filter(|e| e.is_finite())
+        .map_or(source_duration_seconds, |e| e.min(source_duration_seconds));
+    let range_end = clamped_end.max(frames[frames.len() - 1].0).max(range_start);
     let mut split_indices = vec![0_usize];
     let mut change_scores = vec![0.0_f64];
     let mut lumas = vec![frame_diff_and_luma(frames[0].1, frames[0].1).1];
@@ -213,11 +251,14 @@ pub fn detect_video_scenes_from_frames(
         let end_idx = split_indices.get(pos + 1).copied().unwrap_or(frames.len());
         let src_in = frames[start_idx].0;
         let src_out = if end_idx < frames.len() {
-            frames[end_idx].0
+            frames[end_idx].0.min(range_end)
         } else {
-            source_duration_seconds.max(frames[frames.len() - 1].0)
+            range_end
         };
         let dur = (src_out - src_in).max(0.0);
+        if dur <= 1e-6 {
+            continue;
+        }
         let slice_len = end_idx.saturating_sub(start_idx).max(1);
         // サンプル件数は最大 240 のため f64 変換安全
         #[allow(clippy::cast_precision_loss)]
@@ -227,7 +268,7 @@ pub fn detect_video_scenes_from_frames(
         let motion_energy = diffs[start_idx..end_idx].iter().sum::<f64>() / slice_len as f64;
 
         candidates.push(VideoSceneCandidate {
-            candidate_id: format!("{asset_id}_scene_{}", pos + 1),
+            candidate_id: format!("{asset_id}_scene_{}", candidates.len() + 1),
             asset_id: asset_id.clone(),
             source_in_seconds: src_in,
             source_out_seconds: src_out,
@@ -252,10 +293,24 @@ pub fn detect_video_scenes_from_frames(
 ///
 /// # Errors
 ///
-/// アセット未存在、許可フォルダ外、動画デコード失敗時にエラーを返す。
+/// アセット未存在、許可フォルダ外、範囲不正、動画デコード失敗時にエラーを返す。
 pub fn detect_video_scenes_from_doc(
     doc: &ProjectDocument,
     scope: Option<&AllowedFolderScope>,
+    args: &DetectVideoScenesArgs,
+) -> Result<VideoSceneDetectionReport, String> {
+    detect_video_scenes_from_doc_in_project(doc, scope, None, args)
+}
+
+/// プロジェクトルートを考慮して指定範囲 `[start, end]` を均等サンプリングしながらシーン境界を検出する。
+///
+/// # Errors
+///
+/// アセット未存在、許可フォルダ外、範囲不正、動画デコード失敗時にエラーを返す。
+pub fn detect_video_scenes_from_doc_in_project(
+    doc: &ProjectDocument,
+    scope: Option<&AllowedFolderScope>,
+    project_dir: Option<&Path>,
     args: &DetectVideoScenesArgs,
 ) -> Result<VideoSceneDetectionReport, String> {
     let asset = doc
@@ -269,51 +324,103 @@ pub fn detect_video_scenes_from_doc(
         } => source_duration.as_seconds_f64(),
         _ => return Err(format!("asset `{}` is not a video", args.asset_id)),
     };
-    let raw_path = asset
-        .path
-        .absolute
-        .as_deref()
-        .ok_or_else(|| format!("video asset has no absolute path: {}", args.asset_id))?;
-    let path = Path::new(raw_path);
+    if !source_dur.is_finite() || source_dur <= 0.0 {
+        return Err(format!(
+            "video asset `{}` has invalid source duration: {source_dur}",
+            args.asset_id
+        ));
+    }
+
+    let raw_start = args.range_start_seconds.unwrap_or(0.0);
+    let raw_end = args.range_end_seconds.unwrap_or(source_dur);
+    if !raw_start.is_finite() || !raw_end.is_finite() || raw_start < 0.0 || raw_end <= raw_start {
+        return Err(format!(
+            "invalid video scene range [{raw_start}, {raw_end}]"
+        ));
+    }
+    let effective_start = raw_start.min(source_dur);
+    let effective_end = raw_end.min(source_dur);
+    if effective_end <= effective_start + 1e-6 {
+        return Err(format!(
+            "empty video scene range after clamping to source duration {source_dur:.2}s"
+        ));
+    }
+
+    let resolved = resolve_existing_asset_path(&asset.path, project_dir).ok_or_else(|| {
+        format!(
+            "video file not found: {}",
+            asset
+                .path
+                .absolute
+                .as_deref()
+                .or(asset.path.relative.as_deref())
+                .unwrap_or(&args.asset_id)
+        )
+    })?;
     let safe_path = if let Some(guard) = scope {
         guard
-            .validate_path(path)
+            .validate_path(&resolved)
             .map_err(|e| format!("video access denied: {e}"))?
-    } else if path.is_file() {
-        path.to_path_buf()
+    } else if resolved.is_file() {
+        resolved
     } else {
-        return Err(format!("video file not found: {raw_path}"));
+        return Err(format!("video file not found: {}", resolved.display()));
     };
 
     let mut decoder = open_video_decoder(&safe_path, BackendPreference::Auto)
         .map_err(|e| format!("failed to open video decoder: {e}"))?;
-    let start_s = args.range_start_seconds.unwrap_or(0.0).max(0.0);
-    let end_s = args.range_end_seconds.unwrap_or(f64::INFINITY);
     let limit = args.max_sample_frames.clamp(2, 240);
+    let span = effective_end - effective_start;
+    let denom = u32::try_from(limit.saturating_sub(1)).unwrap_or(1).max(1);
     let mut owned = Vec::with_capacity(limit);
 
-    while owned.len() < limit {
-        match decoder.decode_next_frame() {
+    for i in 0..limit {
+        let idx = u32::try_from(i).unwrap_or(denom);
+        let t = (effective_start + span * f64::from(idx) / f64::from(denom))
+            .min((effective_end - 0.001).max(effective_start));
+        match decoder.decode_frame_at_seconds(t) {
             Ok(Some(f)) => {
-                if f.pts_seconds + 1e-6 < start_s {
-                    continue;
+                if f.pts_seconds + 1e-6 >= effective_start && f.pts_seconds <= effective_end + 1e-6
+                {
+                    owned.push((
+                        f.pts_seconds.clamp(effective_start, effective_end),
+                        f.buffer,
+                    ));
                 }
-                if f.pts_seconds > end_s + 1e-6 {
-                    break;
-                }
-                owned.push((f.pts_seconds, f.buffer));
             }
-            Ok(None) => break,
+            Ok(None) => {}
             Err(err) => return Err(format!("failed to decode video frame: {err}")),
         }
     }
     let refs: Vec<(f64, &VideoFrameBuffer)> = owned.iter().map(|(t, b)| (*t, b)).collect();
-    Ok(detect_video_scenes_from_frames(
+    Ok(detect_video_scenes_from_frames_in_range(
         args.asset_id.clone(),
         source_dur,
         &refs,
         args.scene_change_threshold,
+        Some(effective_end),
     ))
+}
+
+/// 再生速度変更時の音声同期妥当性を検査する。
+#[must_use]
+pub fn check_video_audio_sync(
+    has_audio: bool,
+    playback_rate: PlaybackRate,
+    preserve_pitch: bool,
+) -> bool {
+    if !has_audio {
+        return true;
+    }
+    let rate = playback_rate.as_f64();
+    if !rate.is_finite() || rate <= 0.0 {
+        return false;
+    }
+    if preserve_pitch {
+        (0.25..=4.0).contains(&rate)
+    } else {
+        (0.5..=2.0).contains(&rate)
+    }
 }
 
 /// 再生速度を考慮した入出点が元動画尺内に収まるか検証する。
@@ -334,13 +441,15 @@ pub fn validate_video_segment_range(
         )));
     }
     if !source_duration_seconds.is_finite()
+        || source_duration_seconds <= 0.0
         || !source_in_seconds.is_finite()
         || !timeline_duration_seconds.is_finite()
         || source_in_seconds < 0.0
         || timeline_duration_seconds <= 0.0
     {
         return Err(VideoSegmentValidationError::InvalidPlaybackRate(
-            "source_duration, source_in, and timeline_duration must be finite and valid".to_owned(),
+            "source_duration, source_in, and timeline_duration must be finite and positive"
+                .to_owned(),
         ));
     }
 
@@ -402,7 +511,8 @@ pub fn check_duplicate_video_segment(
 /// # Errors
 ///
 /// 元尺超過・重複使用・固定区間侵入時にエラーを返す。
-#[allow(clippy::too_many_arguments)]
+// 元尺境界・重複・レイヤーロック・固定区間・丸め再検証・AudioPolicy・音声同期を一貫して事前検証するため許容
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn plan_supplemental_video_insertion(
     doc: &ProjectDocument,
     asset_id: &AssetId,
@@ -443,12 +553,36 @@ pub fn plan_supplemental_video_insertion(
     check_duplicate_video_segment(doc, asset_id, source_in_seconds, source_out_sec)
         .map_err(|e| e.to_string())?;
 
-    // 固定区間への補足映像侵入を拒否する
+    let ins_end = timeline_start_frame.saturating_add(timeline_duration_frames);
+    // 挿入先レイヤーの存在・非ロック・非重複を確認する
+    let target_layer = doc
+        .layers
+        .iter()
+        .find(|l| l.id == *target_layer_id)
+        .ok_or_else(|| format!("target layer not found: {}", target_layer_id.as_str()))?;
+    if target_layer.locked {
+        return Err(format!(
+            "target layer `{}` is locked",
+            target_layer_id.as_str()
+        ));
+    }
+    if let Some(conflict) = target_layer.clips.iter().find(|c| {
+        let cs = c.timeline_start.get();
+        let ce = cs.saturating_add(c.duration.get());
+        timeline_start_frame < ce && cs < ins_end
+    }) {
+        return Err(format!(
+            "supplemental video [{timeline_start_frame}, {ins_end}) overlaps existing clip `{}` on layer `{}`",
+            conflict.id.as_str(),
+            target_layer_id.as_str()
+        ));
+    }
+
+    // 固定区間への補足映像侵入・末尾固定区間より後ろへの押し出しを拒否する
     if let Some(brief) = confirmed_brief {
         let fps_num = doc.fps.numerator();
         let fps_den = doc.fps.denominator();
         let total = doc.total_duration_frames();
-        let ins_end = timeline_start_frame.saturating_add(timeline_duration_frames);
         for seg in &brief.fixed_segments {
             let (rs, re) = match seg.position {
                 SegmentPosition::Start => {
@@ -460,15 +594,24 @@ pub fn plan_supplemental_video_insertion(
                     (0, len)
                 }
                 SegmentPosition::End => {
+                    if total == 0 {
+                        return Err(format!(
+                            "cannot insert supplemental video with fixed End segment `{}` on empty timeline",
+                            seg.label
+                        ));
+                    }
+                    if ins_end > total || timeline_start_frame >= total {
+                        return Err(format!(
+                            "supplemental video [{timeline_start_frame}, {ins_end}) would push past fixed End segment `{}`",
+                            seg.label
+                        ));
+                    }
                     let Ok(len) =
                         seconds_to_frames_rational(seg.duration_seconds, fps_num, fps_den)
                     else {
                         continue;
                     };
-                    if total < len {
-                        continue;
-                    }
-                    (total - len, total)
+                    (total.saturating_sub(len), total)
                 }
                 SegmentPosition::FrameRange {
                     start_frame,
@@ -484,10 +627,40 @@ pub fn plan_supplemental_video_insertion(
         }
     }
 
-    // 秒をミリ秒単位の有理数へ変換
+    // 秒をミリ秒単位の有理数へ変換し、丸め後の元尺境界を再検証する
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let source_in_ms = (source_in_seconds.max(0.0) * 1000.0).round() as u64;
     let source_in = RationalDuration::from_millis(source_in_ms);
+    let rounded_end = source_in.as_seconds_f64() + timeline_dur_sec * playback_rate.as_f64();
+    if rounded_end > source_dur + 1e-6 {
+        return Err(format!(
+            "rounded video segment end {rounded_end:.3}s exceeds source duration {source_dur:.3}s"
+        ));
+    }
+
+    // AudioPolicy および既存音声トラックとの衝突に応じて B-Roll 音声を制御する
+    let mute_by_policy =
+        confirmed_brief.is_some_and(|b| b.audio_policy == AudioPolicy::MuteAllAudio);
+    let has_overlapping_audio = doc.layers.iter().flat_map(|l| l.clips.iter()).any(|c| {
+        let cs = c.timeline_start.get();
+        let ce = cs.saturating_add(c.duration.get());
+        if !(timeline_start_frame < ce && cs < ins_end) {
+            return false;
+        }
+        matches!(
+            &c.kind,
+            ClipKind::Audio { audio, .. } | ClipKind::Video { audio: Some(audio), .. }
+                if !audio.muted
+        )
+    });
+    let keep_audio = has_audio && !mute_by_policy && !has_overlapping_audio;
+    if keep_audio && !check_video_audio_sync(true, playback_rate, true) {
+        return Err(format!(
+            "playback rate {:.2}x is out of audio-sync safe range for B-Roll",
+            playback_rate.as_f64()
+        ));
+    }
+
     let duration = FrameCount::new(timeline_duration_frames).map_err(|e| e.to_string())?;
     let clip_id = ClipId::new(format!(
         "c_broll_{}_{}",
@@ -513,7 +686,7 @@ pub fn plan_supplemental_video_insertion(
                 playback_rate,
                 preserve_pitch: true,
                 visual: VisualProperties::default(),
-                audio: has_audio.then(AudioProperties::default),
+                audio: keep_audio.then(AudioProperties::default),
             },
         }),
     })
@@ -530,9 +703,10 @@ pub fn execute_detect_video_scenes(
 ) -> Result<Value, String> {
     let parsed: DetectVideoScenesArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid detect_video_scenes arguments: {e}"))?;
-    let report = detect_video_scenes_from_doc(
+    let report = detect_video_scenes_from_doc_in_project(
         ctx.sandbox.draft_document(),
         Some(ctx.folder_scope),
+        ctx.project_dir,
         &parsed,
     )?;
     serde_json::to_value(report).map_err(|e| e.to_string())
@@ -568,6 +742,33 @@ mod tests {
             }) if (requested_end_seconds - 12.0).abs() < 1e-6
                 && (available_max_seconds - 10.0).abs() < 1e-6
                 && (available_timeline_duration_seconds - 3.0).abs() < 1e-6
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn clamps_scene_out_to_range_end_and_rejects_zero_source_duration() -> Result<(), String> {
+        let dark = VideoFrameBuffer::solid_bgra8(32, 32, RgbaColor::new(20, 20, 25, 255));
+        let bright = VideoFrameBuffer::solid_bgra8(32, 32, RgbaColor::new(230, 220, 200, 255));
+        let frames = [(10.0, &dark), (12.0, &bright), (14.0, &bright)];
+        let report =
+            detect_video_scenes_from_frames_in_range("v1", 120.0, &frames, 0.20, Some(15.0));
+        assert_eq!(report.candidates.len(), 2);
+        assert!(
+            report
+                .candidates
+                .iter()
+                .all(|c| c.source_in_seconds >= 10.0 && c.source_out_seconds <= 15.0 + 1e-6)
+        );
+        let speed_1x = PlaybackRate::new(1, 1).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            validate_video_segment_range(0.0, 0.0, 1.0, speed_1x),
+            Err(VideoSegmentValidationError::InvalidPlaybackRate(_))
+        ));
+        assert!(!check_video_audio_sync(
+            true,
+            PlaybackRate::new(5, 1).map_err(|e| e.to_string())?,
+            true
         ));
         Ok(())
     }

@@ -170,6 +170,7 @@ fn setup_phase_b2_document(
                         text_color: RgbaColor::WHITE,
                         outline_color: RgbaColor::new(0, 0, 0, 255),
                         outline_width: 2.5,
+                        max_width_px: None,
                         alignment: TextAlignment::Center,
                         visual: VisualProperties::default(),
                     }),

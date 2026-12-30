@@ -442,11 +442,27 @@ pub fn fit_subtitle_to_safe_box(
     text_locked: bool,
 ) -> SubtitleFitResult {
     let safe_box = compute_subtitle_safe_box(canvas_w, canvas_h, style, layout);
-    let initial_size = static_font_size(&sub.font_size, style.body_font_size).clamp(8.0, 240.0);
+    let initial_size = if style.body_font_size.is_finite() && style.body_font_size > 0.0 {
+        style.body_font_size.clamp(8.0, 240.0)
+    } else {
+        static_font_size(&sub.font_size, 42.0).clamp(8.0, 240.0)
+    };
     let min_size = style.min_body_font_size.clamp(8.0, initial_size);
 
     let mut cur_size = initial_size;
     let mut last_metrics;
+    let ch = f64::from(canvas_h.max(1));
+    let is_vertical = canvas_h > canvas_w;
+    let margin_top = style
+        .safe_margin_top_ratio
+        .max(if is_vertical { 0.12 } else { 0.06 })
+        .clamp(0.04, 0.30);
+    let margin_bottom = style
+        .safe_margin_bottom_ratio
+        .max(if is_vertical { 0.22 } else { 0.06 })
+        .clamp(0.04, 0.35);
+    let top_edge = -ch * 0.5 + ch * margin_top;
+    let bottom_edge = ch * 0.5 - ch * margin_bottom;
 
     loop {
         // f64 フォントサイズを cosmic-text 用の f32 へ変換
@@ -456,22 +472,17 @@ pub fn fit_subtitle_to_safe_box(
 
         let fits = last_metrics.measured_width_px <= safe_box.max_width_px
             && last_metrics.measured_height_px <= safe_box.max_height_px;
+        let half_h = f64::from(last_metrics.measured_height_px) * 0.5;
+        // 下端をはみ出す場合は先に上方向（安全域内）へ退避する（019 §4.4）
+        let desired_y = safe_box.y_center_px;
+        let max_safe_y = (bottom_edge - half_h).max(top_edge + half_h);
+        let min_safe_y = top_edge + half_h;
+        let adjusted_y = if desired_y + half_h > bottom_edge {
+            max_safe_y.clamp(min_safe_y.min(max_safe_y), max_safe_y)
+        } else {
+            desired_y
+        };
         if fits || cur_size <= min_size + 0.01 {
-            // はみ出し時は位置を安全域下端基準へ引き上げる（本文は変更しない）
-            let ch = f64::from(canvas_h.max(1));
-            let is_vertical = canvas_h > canvas_w;
-            let margin_bottom = style
-                .safe_margin_bottom_ratio
-                .max(if is_vertical { 0.22 } else { 0.06 })
-                .clamp(0.04, 0.35);
-            let bottom_edge = ch * 0.5 - ch * margin_bottom;
-            let half_h = f64::from(last_metrics.measured_height_px) * 0.5;
-            let adjusted_y = if fits {
-                (bottom_edge - half_h).min(safe_box.y_center_px)
-            } else {
-                safe_box.y_center_px
-            };
-
             let recommended_max_chars = if fits {
                 None
             } else {
@@ -574,6 +585,12 @@ pub fn build_scene_layout_commands(
     let is_vertical = canvas_h > canvas_w;
 
     let mut commands = Vec::new();
+    // 明色スタイル（wedding_bright_margin 等）で暗色文字が背景に溶けないよう背景色も同期する
+    commands.push(EditCommand::SetProjectMeta {
+        name: None,
+        resolution: None,
+        background_color: Some(style.background_color),
+    });
     let mut updated_clip_ids = Vec::new();
     let count = clip_ids.len().max(1);
 
@@ -670,7 +687,28 @@ pub fn build_scene_layout_commands(
         let ClipKind::Subtitle(sub) = &clip.kind else {
             return Err(format!("clip `{sub_id}` is not a subtitle clip"));
         };
-        let fit = fit_subtitle_to_safe_box(sub, canvas_w, canvas_h, style, layout, subtitle_locked);
+        // 適用後のスタイル書体・縁取り幅・本文サイズを反映した候補で実測する
+        let mut candidate_sub = sub.clone();
+        candidate_sub.font_family.clone_from(&style.font_family);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            candidate_sub.outline_width = style.outline_width as f32;
+        }
+        let fit = fit_subtitle_to_safe_box(
+            &candidate_sub,
+            canvas_w,
+            canvas_h,
+            style,
+            layout,
+            subtitle_locked,
+        );
+        commands.push(set_clip_param(
+            &clip.id,
+            ParameterPath::SubtitleMaxWidthPx,
+            ParameterValue::Number {
+                value: f64::from(fit.box_width_px),
+            },
+        ));
         commands.push(set_clip_param(
             &clip.id,
             ParameterPath::SubtitleFontFamily,
@@ -766,16 +804,19 @@ pub fn execute_apply_scene_layout(
     let parsed: ApplySceneLayoutArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid apply_scene_layout arguments: {e}"))?;
 
-    ctx.sandbox
-        .check_expected_revision(parsed.expected_draft_revision)?;
-
-    let fingerprint = serde_json::to_string(args).map_err(|e| e.to_string())?;
-    if let Some(replayed) = ctx
-        .sandbox
-        .check_or_replay_operation(parsed.operation_id.as_deref(), &fingerprint)?
-    {
+    let fingerprint = format!(
+        "apply_scene_layout::{}",
+        serde_json::to_string(args).map_err(|e| e.to_string())?
+    );
+    if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
+        "apply_scene_layout",
+        parsed.operation_id.as_deref(),
+        &fingerprint,
+    )? {
         return Ok(replayed);
     }
+    ctx.sandbox
+        .check_expected_revision(parsed.expected_draft_revision)?;
 
     let style = find_style_pack(&parsed.style_id)
         .ok_or_else(|| format!("unknown style_id: {}", parsed.style_id))?;
@@ -797,8 +838,12 @@ pub fn execute_apply_scene_layout(
         "updated_clip_ids": res.updated_clip_ids,
         "subtitle_fit": res.subtitle_fit,
     });
-    ctx.sandbox
-        .record_operation(parsed.operation_id.as_deref(), fingerprint, output.clone());
+    ctx.sandbox.record_operation(
+        "apply_scene_layout",
+        parsed.operation_id.as_deref(),
+        fingerprint,
+        output.clone(),
+    );
     Ok(output)
 }
 
@@ -825,7 +870,7 @@ mod tests {
     #[test]
     fn long_locked_subtitle_never_truncates_and_reports_locked_overflow() -> Result<(), String> {
         let style = find_style_pack("vertical_short").ok_or("missing vertical_short")?;
-        let very_long = "あいうえおかきくけこ".repeat(25);
+        let very_long = "あいうえおかきくけこ".repeat(45);
         let sub = SubtitleProperties::new(very_long);
         let locked_fit =
             fit_subtitle_to_safe_box(&sub, 1080, 1920, &style, SceneLayoutKind::FullBleed, true);

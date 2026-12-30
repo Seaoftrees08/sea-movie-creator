@@ -1,6 +1,6 @@
 //! 動的自己記述ツールレジストリ (`HostToolRegistry`) および軽量 `DraftSandbox` 実行環境。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -37,7 +37,7 @@ use crate::ai::provider::{
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
 use crate::ai::quality_review::{
-    ContactSheetOptions as DraftContactSheetOptions, QualityCheckOptions,
+    CompositeFrameCacheKey, ContactSheetOptions as DraftContactSheetOptions, QualityCheckOptions,
     execute_check_draft_quality, execute_render_draft_contact_sheet,
 };
 use crate::ai::reference_style::{AnalyzeReferenceVideoArgs, execute_analyze_reference_video};
@@ -49,6 +49,7 @@ use crate::ai::timeline_query::execute_query_timeline_clips;
 use crate::ai::video_scenes::{DetectVideoScenesArgs, execute_detect_video_scenes};
 use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
+use crate::media::decoder::VideoFrameBuffer;
 use crate::timeline::command::EditCommand;
 use crate::timeline::dispatcher::CommandDispatcher;
 use crate::timeline::document::ProjectDocument;
@@ -96,6 +97,8 @@ impl AgentToolDescriptor {
     }
 }
 
+const MAX_COMPOSITE_FRAME_CACHE_ENTRIES: usize = 64;
+
 /// 本番 `ProjectDocument` を汚さずに複数ステップの編集を積み上げて検証する軽量サンドボックス。
 #[derive(Debug, Clone)]
 pub struct DraftSandbox {
@@ -104,8 +107,12 @@ pub struct DraftSandbox {
     dispatcher: CommandDispatcher,
     accumulated_commands: Vec<EditCommand>,
     draft_revision: u64,
-    applied_operations: HashMap<String, (String, Value)>,
+    applied_operations: HashMap<(String, String), (String, Value)>,
     scene_clip_map: HashMap<String, Vec<String>>,
+    locked_chapters: HashSet<String>,
+    locked_scene_subtitles: HashMap<String, String>,
+    locked_scene_assets: HashMap<String, Vec<String>>,
+    composite_frame_cache: HashMap<CompositeFrameCacheKey, VideoFrameBuffer>,
 }
 
 impl DraftSandbox {
@@ -121,6 +128,10 @@ impl DraftSandbox {
             draft_revision: 0,
             applied_operations: HashMap::new(),
             scene_clip_map: HashMap::new(),
+            locked_chapters: HashSet::new(),
+            locked_scene_subtitles: HashMap::new(),
+            locked_scene_assets: HashMap::new(),
+            composite_frame_cache: HashMap::new(),
         }
     }
 
@@ -159,44 +170,49 @@ impl DraftSandbox {
         Ok(())
     }
 
-    /// 冪等操作 ID の重複・引数衝突を確認する。
+    /// ツール名＋冪等操作 ID の重複・引数衝突を確認する。
     ///
-    /// 同一 ID かつ同一引数なら前回結果 `Ok(Some(...))` を返し、
-    /// 同一 ID で異なる引数ならエラーを返します。
+    /// 同一 `(tool_name, operation_id)` かつ同一引数なら前回結果 `Ok(Some(...))` を返し、
+    /// 異なる引数ならエラーを返します。別ツール間の `operation_id` 衝突も防ぎます。
     ///
     /// # Errors
     ///
-    /// 同じ `operation_id` で異なる引数が送られた場合にエラーを返す。
+    /// 同じ `(tool_name, operation_id)` で異なる引数が送られた場合にエラーを返す。
     pub fn check_or_replay_operation(
         &self,
+        tool_name: &str,
         op_id: Option<&str>,
         args_fingerprint: &str,
     ) -> Result<Option<Value>, String> {
         let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        let Some((prev_fp, prev_result)) = self.applied_operations.get(id) else {
+        let key = (tool_name.to_owned(), id.to_owned());
+        let Some((prev_fp, prev_result)) = self.applied_operations.get(&key) else {
             return Ok(None);
         };
         if prev_fp == args_fingerprint {
             Ok(Some(prev_result.clone()))
         } else {
             Err(format!(
-                "operation_id `{id}` was already used with different arguments"
+                "operation_id `{id}` for tool `{tool_name}` was already used with different arguments"
             ))
         }
     }
 
-    /// 冪等操作 ID と実行結果を記録する。
+    /// ツール名＋冪等操作 ID と実行結果を記録する。
     pub fn record_operation(
         &mut self,
+        tool_name: &str,
         op_id: Option<&str>,
         args_fingerprint: String,
         result: Value,
     ) {
         if let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
-            self.applied_operations
-                .insert(id.to_owned(), (args_fingerprint, result));
+            self.applied_operations.insert(
+                (tool_name.to_owned(), id.to_owned()),
+                (args_fingerprint, result),
+            );
         }
     }
 
@@ -211,6 +227,50 @@ impl DraftSandbox {
         self.scene_clip_map = map;
     }
 
+    /// ホスト側でロック済みの章 ID 集合を返す。
+    #[must_use]
+    pub const fn locked_chapters(&self) -> &HashSet<String> {
+        &self.locked_chapters
+    }
+
+    /// 章 ID をロック済みとして登録する。
+    pub fn lock_chapter(&mut self, chapter_id: impl Into<String>) {
+        self.locked_chapters.insert(chapter_id.into());
+    }
+
+    /// ホスト側でロック済みのシーン字幕テキスト対応表を返す。
+    #[must_use]
+    pub const fn locked_scene_subtitles(&self) -> &HashMap<String, String> {
+        &self.locked_scene_subtitles
+    }
+
+    /// シーンの確定字幕テキストをロック済みとして登録する。
+    pub fn lock_scene_subtitle(&mut self, scene_id: impl Into<String>, text: impl Into<String>) {
+        self.locked_scene_subtitles
+            .insert(scene_id.into(), text.into());
+    }
+
+    /// ホスト側でロック済みのシーン素材 ID 一覧対応表を返す。
+    #[must_use]
+    pub const fn locked_scene_assets(&self) -> &HashMap<String, Vec<String>> {
+        &self.locked_scene_assets
+    }
+
+    /// シーンの使用素材 ID 一覧をロック済みとして登録する。
+    pub fn lock_scene_assets(&mut self, scene_id: impl Into<String>, asset_ids: Vec<String>) {
+        self.locked_scene_assets.insert(scene_id.into(), asset_ids);
+    }
+
+    /// 上限付きコンタクトシート合成フレームキャッシュへの可変参照を返す。
+    pub fn composite_frame_cache_mut(
+        &mut self,
+    ) -> &mut HashMap<CompositeFrameCacheKey, VideoFrameBuffer> {
+        if self.composite_frame_cache.len() > MAX_COMPOSITE_FRAME_CACHE_ENTRIES {
+            self.composite_frame_cache.clear();
+        }
+        &mut self.composite_frame_cache
+    }
+
     /// ドラフト状態を現在のライブドキュメント状態へリセットし、蓄積コマンドも破棄する。
     pub fn reset(&mut self) {
         self.draft_doc = self.base_doc.clone();
@@ -219,6 +279,10 @@ impl DraftSandbox {
         self.draft_revision = 0;
         self.applied_operations.clear();
         self.scene_clip_map.clear();
+        self.locked_chapters.clear();
+        self.locked_scene_subtitles.clear();
+        self.locked_scene_assets.clear();
+        self.composite_frame_cache.clear();
     }
 
     /// 外部でライブドキュメントが更新された場合（承認適用後など）に新しい基点へ同期リセットする。
@@ -230,6 +294,10 @@ impl DraftSandbox {
         self.draft_revision = 0;
         self.applied_operations.clear();
         self.scene_clip_map.clear();
+        self.locked_chapters.clear();
+        self.locked_scene_subtitles.clear();
+        self.locked_scene_assets.clear();
+        self.composite_frame_cache.clear();
     }
 
     /// 編集コマンドをドラフトへ適用し、整合性が取れた場合のみ蓄積リストへ記録する。
@@ -459,12 +527,44 @@ impl HostToolRegistry {
         args: &Value,
         ctx: &mut ToolExecutionContext<'_>,
     ) -> Result<Value, String> {
-        let (_, tool) = self
+        let (desc, tool) = self
             .tools
             .iter()
             .find(|(d, _)| d.name == name)
             .ok_or_else(|| format!("unknown host tool `{name}`"))?;
-        tool.execute(args, ctx)
+
+        if desc.safety_class != ToolSafetyClass::DraftMutation {
+            return tool.execute(args, ctx);
+        }
+
+        // DraftMutation 共通ミドルウェア: リプレイ優先 → 版検証 → スナップショット原子実行 → 記録
+        let op_id = args.get("operation_id").and_then(Value::as_str);
+        let expected_rev = args.get("expected_draft_revision").and_then(Value::as_u64);
+        let fingerprint = format!(
+            "{name}::{}",
+            serde_json::to_string(args).map_err(|e| e.to_string())?
+        );
+
+        if let Some(replayed) = ctx
+            .sandbox
+            .check_or_replay_operation(name, op_id, &fingerprint)?
+        {
+            return Ok(replayed);
+        }
+        ctx.sandbox.check_expected_revision(expected_rev)?;
+
+        let prev_sandbox = ctx.sandbox.clone();
+        match tool.execute(args, ctx) {
+            Ok(result) => {
+                ctx.sandbox
+                    .record_operation(name, op_id, fingerprint, result.clone());
+                Ok(result)
+            }
+            Err(err) => {
+                *ctx.sandbox = prev_sandbox;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1257,17 +1357,20 @@ impl AgentTool for CompileMovieBlueprintTool {
         let replace_draft = args["replace_draft"].as_bool().unwrap_or(true);
         (ctx.on_progress)("構成プランをタイムラインへコンパイル中...");
 
+        // 失敗時に既存下書きを破壊しないよう、先にコンパイルを完了させてから置換する
+        let compile_base = if replace_draft {
+            ctx.sandbox.base_document()
+        } else {
+            ctx.sandbox.draft_document()
+        };
+        let compiled =
+            compile_blueprint_to_edit_command(compile_base, &blueprint, Some(ctx.folder_scope))
+                .map_err(|e| e.to_string())?;
+
         if replace_draft {
             ctx.sandbox.reset();
         }
-        let compiled = compile_blueprint_to_edit_command(
-            ctx.sandbox.draft_document(),
-            &blueprint,
-            Some(ctx.folder_scope),
-        )
-        .map_err(|e| e.to_string())?;
-
-        ctx.sandbox.apply_command(compiled.command)?;
+        ctx.sandbox.apply_command_atomic(compiled.command)?;
         Ok(json!({
             "compiled": true,
             "summary": compiled.summary,

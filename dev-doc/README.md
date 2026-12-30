@@ -51,4 +51,4 @@
 | 016 | 追加編集時の写真・字幕クロス監査、EXIF 向き自動補正、CLI Vision 対応＆画像トークン圧縮設計書 | Implemented | [`completed/016-ai-vision-audit-exif-and-token-compression.md`](completed/016-ai-vision-audit-exif-and-token-compression.md) |
 | 017 | エディタ UX 改善設計書（タイムライン再生位置追随・プレビュー画面外カラー＆境界・JSON 設定ハイライト） | Implemented | [`completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md`](completed/017-editor-ux-timeline-follow-preview-backdrop-json-hl.md) |
 | 018 | エージェントハーネス高度化設計書（決定論バルク編集・軽量クエリ・選別＆キャッシュ監査・既読フォルダ保護） | Implemented | [`completed/018-agent-harness-bulk-edit-and-selective-audit.md`](completed/018-agent-harness-bulk-edit-and-selective-audit.md) |
-| 019 | AI 動画制作の品質改善（制作要件・絵コンテ・デザイン・下書き検査・Rust ツール） | Implemented | [`completed/019-ai-movie-quality.md`](completed/019-ai-movie-quality.md) |
+| 019 | AI 動画制作の品質改善（制作要件・絵コンテ・デザイン・下書き検査・Rust ツール） | In Progress | [`019-ai-movie-quality.md`](019-ai-movie-quality.md) |

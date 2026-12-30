@@ -116,10 +116,8 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
     assert_eq!(sandbox.draft_revision(), 1);
     let rev_after_first = sandbox.draft_revision();
 
-    // 同一 operation_id + 同一引数の再送は二重適用しない
+    // 同一 operation_id + 同一引数の再送は元の expected_draft_revision のままでも二重適用しない
     let replay_resp = {
-        let mut args_replay = args.clone();
-        args_replay["expected_draft_revision"] = json!(rev_after_first);
         let mut ctx = ToolExecutionContext {
             folder_scope: &scope,
             sandbox: &mut sandbox,
@@ -135,8 +133,9 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
             extra_extensions: Vec::new(),
             project_dir: None,
         };
-        let err = registry.execute("compile_story_plan", &args_replay, &mut ctx);
-        assert!(err.is_err());
+        let replayed = registry.execute("compile_story_plan", &args, &mut ctx)?;
+        assert_eq!(replayed, first_resp);
+        assert_eq!(sandbox.draft_revision(), rev_after_first);
 
         let mut ctx2 = ToolExecutionContext {
             folder_scope: &scope,
@@ -170,7 +169,7 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
         .layers
         .iter()
         .flat_map(|l| l.clips.iter())
-        .find(|c| c.id.as_str() == "c_sp_sc_1_sub")
+        .find(|c| c.id.as_str().starts_with("c_sp_sc_1_") && c.id.as_str().ends_with("_sub"))
         .cloned()
         .ok_or("missing sc_1 subtitle")?;
 
@@ -211,7 +210,7 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
         .layers
         .iter()
         .flat_map(|l| l.clips.iter())
-        .find(|c| c.id.as_str() == "c_sp_sc_1_sub")
+        .find(|c| c.id.as_str() == sc1_sub_before.id.as_str())
         .cloned()
         .ok_or("missing sc_1 subtitle after partial regen")?;
     assert_eq!(sc1_sub_before, sc1_sub_after);
@@ -221,7 +220,7 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
         .layers
         .iter()
         .flat_map(|l| l.clips.iter())
-        .find(|c| c.id.as_str() == "c_sp_sc_2_sub")
+        .find(|c| c.id.as_str().starts_with("c_sp_sc_2_") && c.id.as_str().ends_with("_sub"))
         .ok_or("missing sc_2 subtitle after partial regen")?;
     let ClipKind::Subtitle(sub) = &sc2_sub.kind else {
         return Err("expected subtitle clip".into());
