@@ -3,7 +3,7 @@
 //! AI の提案やメモリ更新パッチでユーザーの確定条件が上書きされないよう、
 //! ホストが保有する [`CreativeBrief`] を正本として有理数 fps で検証します。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,7 @@ pub enum AudioPolicy {
     AllowMusic,
     /// BGM 音楽の追加を禁止する（音声専用クリップ不可、動画素材音声は許容）。
     NoMusic,
-    /// 全音声を禁止する（音声クリップおよび未ミュート動画音声が不可）。
+    /// 全音声を禁止する（未ミュートの音声クリップおよび未ミュート動画音声が不可）。
     MuteAllAudio,
 }
 
@@ -766,7 +766,9 @@ pub fn verify_document_against_brief(
             for layer in &doc.layers {
                 for clip in &layer.clips {
                     match &clip.kind {
-                        ClipKind::Audio { .. } => active_audio_count += 1,
+                        ClipKind::Audio { audio, .. } if !audio.muted && !layer.muted => {
+                            active_audio_count += 1;
+                        }
                         ClipKind::Video { audio: Some(a), .. } if !a.muted && !layer.muted => {
                             active_audio_count += 1;
                         }
@@ -1000,51 +1002,56 @@ fn check_fixed_segment(
     }
 
     if fail_reason.is_none() && seg.forbid_transition_intrusion {
-        let primary_assets: HashSet<&str> = target_images
-            .iter()
-            .filter_map(|c| match &c.kind {
-                ClipKind::Image { asset_id, .. } => Some(asset_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        let primary_bounds: HashSet<(u64, u64)> = target_images
-            .iter()
-            .map(|c| {
-                (
-                    c.timeline_start.get(),
-                    c.timeline_start.get().saturating_add(c.duration.get()),
-                )
-            })
-            .collect();
+        // 固定区間全体を単独で覆う代表クリップから単一の (asset_id, (start, end)) を確定する。
+        // ぼかし背景コピー（同一アセット・同一区間）のみ例外許容し、別画像・動画・別区間重なりは侵入とみなす。
+        let primary = target_images.iter().find_map(|c| {
+            let cs = c.timeline_start.get();
+            let ce = cs.saturating_add(c.duration.get());
+            if cs <= range_start
+                && ce >= range_end
+                && let ClipKind::Image { asset_id, .. } = &c.kind
+            {
+                Some((asset_id.as_str(), (cs, ce)))
+            } else {
+                None
+            }
+        });
 
-        for clip in &overlapping_visuals {
-            match &clip.kind {
-                ClipKind::Video { .. } => {
-                    fail_reason = Some(format!(
-                        "固定区間「{}」に動画クリップ `{}` が侵入しています",
-                        seg.label, clip.id
-                    ));
-                    break;
-                }
-                ClipKind::Image { asset_id, .. } => {
-                    let bounds = (
-                        clip.timeline_start.get(),
-                        clip.timeline_start
-                            .get()
-                            .saturating_add(clip.duration.get()),
-                    );
-                    let is_same_backdrop = primary_assets.contains(asset_id.as_str())
-                        && primary_bounds.contains(&bounds);
-                    if !is_same_backdrop {
+        if let Some((primary_asset, primary_bounds)) = primary {
+            for clip in &overlapping_visuals {
+                match &clip.kind {
+                    ClipKind::Video { .. } => {
                         fail_reason = Some(format!(
-                            "固定区間「{}」に別画像または遷移 `{}` が侵入しています",
+                            "固定区間「{}」に動画クリップ `{}` が侵入しています",
                             seg.label, clip.id
                         ));
                         break;
                     }
+                    ClipKind::Image { asset_id, .. } => {
+                        let bounds = (
+                            clip.timeline_start.get(),
+                            clip.timeline_start
+                                .get()
+                                .saturating_add(clip.duration.get()),
+                        );
+                        let is_same_backdrop =
+                            asset_id.as_str() == primary_asset && bounds == primary_bounds;
+                        if !is_same_backdrop {
+                            fail_reason = Some(format!(
+                                "固定区間「{}」に別画像または遷移 `{}` が侵入しています",
+                                seg.label, clip.id
+                            ));
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+        } else {
+            fail_reason = Some(format!(
+                "固定区間「{}」[{range_start}, {range_end}) を単独で覆う画像がなく、複数クリップまたは遷移が侵入しています",
+                seg.label
+            ));
         }
     }
 
@@ -1575,6 +1582,193 @@ mod tests {
             keyframes: Vec::new(),
             extrapolation: crate::core::animation::ExtrapolationMode::Clamp,
         }));
+        Ok(())
+    }
+
+    #[test]
+    // 固定区間の侵入判定 4 ケース（ぼかし背景許容・クロスフェード侵入・同キー別素材・同素材分割）を網羅検証するため許容
+    #[allow(clippy::too_many_lines)]
+    fn fixed_segment_forbid_transition_intrusion_detects_crossfade_and_allows_same_backdrop()
+    -> Result<(), String> {
+        let make_img_asset = |id: &str, name: &str| -> Result<Asset, String> {
+            Ok(Asset {
+                id: AssetId::new(id).map_err(|e| e.to_string())?,
+                name: name.to_owned(),
+                path: AssetPath::from_absolute(format!("/tmp/{name}")),
+                kind: AssetKind::Image {
+                    width: 1920,
+                    height: 1080,
+                },
+                status: AssetStatus::Available,
+            })
+        };
+        let make_img_clip =
+            |id: &str, asset_id: &str, start: u64, dur: u64| -> Result<Clip, String> {
+                Ok(Clip {
+                    id: ClipId::new(id).map_err(|e| e.to_string())?,
+                    name: id.to_owned(),
+                    timeline_start: FrameIndex::new(start),
+                    duration: FrameCount::new(dur).map_err(|e| e.to_string())?,
+                    effect_offset_frames: 0,
+                    effect_duration_frames: None,
+                    midpoints: Vec::new(),
+                    kind: ClipKind::Image {
+                        asset_id: AssetId::new(asset_id).map_err(|e| e.to_string())?,
+                        visual: VisualProperties::default(),
+                    },
+                })
+            };
+
+        let mut base_doc = ProjectDocument::new("intrusion_test");
+        base_doc.fps = FrameRate::new(30, 1).map_err(|e| e.to_string())?;
+        base_doc.assets.push(make_img_asset("a_prev", "prev.jpg")?);
+        base_doc
+            .assets
+            .push(make_img_asset("a_group_1", "group_1.jpg")?);
+        base_doc
+            .assets
+            .push(make_img_asset("a_group_2", "group_2.jpg")?);
+
+        let brief_any = CreativeBrief {
+            target_duration_seconds: Some(20.0),
+            fixed_segments: vec![FixedSegmentConstraint {
+                id: "end_static".to_owned(),
+                label: "末尾10秒".to_owned(),
+                position: SegmentPosition::End,
+                duration_seconds: 10.0,
+                asset_name_or_id: None,
+                forbid_motion: true,
+                forbid_transition_intrusion: true,
+                priority: ConstraintPriority::Required,
+                evidence: ConstraintEvidence::default(),
+            }],
+            ..CreativeBrief::default()
+        };
+
+        // 1) asset_name_or_id: None で単一画像 + 同一アセット・同一区間のぼかし背景コピーは Pass
+        let mut ok_doc = base_doc.clone();
+        let mut main_layer = Layer::new(LayerId::new("l_main").map_err(|e| e.to_string())?, "Main");
+        main_layer
+            .clips
+            .push(make_img_clip("c_prev", "a_prev", 0, 300)?);
+        main_layer
+            .clips
+            .push(make_img_clip("c_end", "a_group_1", 300, 300)?);
+        let mut bg_layer = Layer::new(LayerId::new("l_bg").map_err(|e| e.to_string())?, "Backdrop");
+        bg_layer
+            .clips
+            .push(make_img_clip("c_end_bg", "a_group_1", 300, 300)?);
+        ok_doc.layers.push(main_layer);
+        ok_doc.layers.push(bg_layer);
+        assert!(verify_document_against_brief(&ok_doc, None, &brief_any).passed_required);
+
+        // 2) 別画像のクロスフェード重なり [0, 330) が [300, 600) に侵入すると Fail
+        let mut crossfade_doc = base_doc.clone();
+        let mut cf_main = Layer::new(LayerId::new("l_main").map_err(|e| e.to_string())?, "Main");
+        cf_main
+            .clips
+            .push(make_img_clip("c_prev", "a_prev", 0, 330)?);
+        let mut cf_end = Layer::new(LayerId::new("l_end").map_err(|e| e.to_string())?, "End");
+        cf_end
+            .clips
+            .push(make_img_clip("c_end", "a_group_1", 300, 300)?);
+        crossfade_doc.layers.push(cf_main);
+        crossfade_doc.layers.push(cf_end);
+        assert!(!verify_document_against_brief(&crossfade_doc, None, &brief_any).passed_required);
+
+        // 3) asset_name_or_id: Some("group") でも同キー一致する別アセット 2 枚が重なれば Fail
+        let mut brief_group = brief_any.clone();
+        brief_group.fixed_segments[0].asset_name_or_id = Some("group".to_owned());
+        let mut two_group_doc = base_doc.clone();
+        let mut g1_layer = Layer::new(LayerId::new("l_g1").map_err(|e| e.to_string())?, "G1");
+        g1_layer
+            .clips
+            .push(make_img_clip("c_prev", "a_prev", 0, 300)?);
+        g1_layer
+            .clips
+            .push(make_img_clip("c_g1", "a_group_1", 300, 300)?);
+        let mut g2_layer = Layer::new(LayerId::new("l_g2").map_err(|e| e.to_string())?, "G2");
+        g2_layer
+            .clips
+            .push(make_img_clip("c_g2", "a_group_2", 300, 300)?);
+        two_group_doc.layers.push(g1_layer);
+        two_group_doc.layers.push(g2_layer);
+        assert!(!verify_document_against_brief(&two_group_doc, None, &brief_group).passed_required);
+
+        // 4) 同一アセットを [300, 450) + [450, 600) に分割した場合は単独カバーなしのため Fail
+        let mut split_doc = base_doc;
+        let mut sp_layer = Layer::new(LayerId::new("l_main").map_err(|e| e.to_string())?, "Main");
+        sp_layer
+            .clips
+            .push(make_img_clip("c_prev", "a_prev", 0, 300)?);
+        sp_layer
+            .clips
+            .push(make_img_clip("c_s1", "a_group_1", 300, 150)?);
+        sp_layer
+            .clips
+            .push(make_img_clip("c_s2", "a_group_1", 450, 150)?);
+        split_doc.layers.push(sp_layer);
+        assert!(!verify_document_against_brief(&split_doc, None, &brief_any).passed_required);
+
+        Ok(())
+    }
+
+    #[test]
+    fn mute_all_audio_respects_audio_clip_and_layer_muted_flags() -> Result<(), String> {
+        let mut doc = ProjectDocument::new("mute_audio_test");
+        doc.fps = FrameRate::new(30, 1).map_err(|e| e.to_string())?;
+        let bgm_id = AssetId::new("a_bgm").map_err(|e| e.to_string())?;
+        doc.assets.push(Asset {
+            id: bgm_id.clone(),
+            name: "bgm.wav".to_owned(),
+            path: AssetPath::from_absolute("/tmp/bgm.wav"),
+            kind: AssetKind::Audio {
+                sample_rate_hz: 48_000,
+                channels: 2,
+                source_duration: RationalDuration::new(10, 1).map_err(|e| e.to_string())?,
+            },
+            status: AssetStatus::Available,
+        });
+        let mut layer = Layer::new(LayerId::new("l_aud").map_err(|e| e.to_string())?, "Audio");
+        layer.clips.push(Clip {
+            id: ClipId::new("c_bgm").map_err(|e| e.to_string())?,
+            name: "BGM".to_owned(),
+            timeline_start: FrameIndex::new(0),
+            duration: FrameCount::new(300).map_err(|e| e.to_string())?,
+            effect_offset_frames: 0,
+            effect_duration_frames: None,
+            midpoints: Vec::new(),
+            kind: ClipKind::Audio {
+                asset_id: bgm_id,
+                source_in: RationalDuration::ZERO,
+                playback_rate: PlaybackRate::default(),
+                preserve_pitch: true,
+                audio: AudioProperties::default(),
+            },
+        });
+        doc.layers.push(layer);
+
+        let brief = CreativeBrief {
+            audio_policy: AudioPolicy::MuteAllAudio,
+            ..CreativeBrief::default()
+        };
+
+        // 未ミュート音声クリップ -> Fail
+        assert!(!verify_document_against_brief(&doc, None, &brief).passed_required);
+
+        // クリップミュート -> Pass
+        if let ClipKind::Audio { audio, .. } = &mut doc.layers[0].clips[0].kind {
+            audio.muted = true;
+        }
+        assert!(verify_document_against_brief(&doc, None, &brief).passed_required);
+
+        // レイヤーミュート -> Pass
+        if let ClipKind::Audio { audio, .. } = &mut doc.layers[0].clips[0].kind {
+            audio.muted = false;
+        }
+        doc.layers[0].muted = true;
+        assert!(verify_document_against_brief(&doc, None, &brief).passed_required);
+
         Ok(())
     }
 }

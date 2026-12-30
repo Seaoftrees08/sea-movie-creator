@@ -262,10 +262,6 @@ fn p018_m1_vision_failure_does_not_mark_folder_as_ingested()
 
     let inspect_calls = Arc::new(AtomicUsize::new(0));
     let mut registry = HostToolRegistry::with_builtin_tools();
-    registry.register(Box::new(CountingInspectTool {
-        calls: Arc::clone(&inspect_calls),
-    }));
-
     registry.register(Box::new(ReturningOneImageInspectTool {
         calls: Arc::clone(&inspect_calls),
         image_path: dir.0.join("photo.png").display().to_string(),

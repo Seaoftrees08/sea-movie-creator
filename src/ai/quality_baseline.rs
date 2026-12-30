@@ -83,7 +83,7 @@ pub struct BaselineRunMetrics {
     pub unique_image_asset_count: usize,
     /// 字幕クリップ総数。
     pub subtitle_clip_count: usize,
-    /// 音声クリップ総数。
+    /// 有効（未ミュート）な音声クリップおよび動画音声の数。
     pub audio_clip_count: usize,
     /// 仮字幕と判定された字幕クリップ数。
     pub placeholder_subtitle_count: usize,
@@ -174,8 +174,10 @@ pub fn measure_document_metrics(
                         });
                     }
                 }
-                ClipKind::Audio { .. } => {
-                    audio_clip_count += 1;
+                ClipKind::Audio { audio, .. } => {
+                    if !audio.muted && !layer.muted {
+                        audio_clip_count += 1;
+                    }
                 }
                 ClipKind::Video { audio, .. } => {
                     if let Some(a) = audio
@@ -620,6 +622,50 @@ mod tests {
                 "missing violation code `{expected_code}` in {codes:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn measure_document_metrics_ignores_muted_audio_clips_and_muted_layers() -> Result<(), String> {
+        let mut doc = sample_doc()?;
+        let unmuted = measure_document_metrics(&doc, 0, 0, 0);
+        assert_eq!(unmuted.audio_clip_count, 1);
+
+        let targets = BaselineTargetThresholds {
+            expected_duration_frames: None,
+            duration_tolerance_frames: 1,
+            forbidden_asset_names: Vec::new(),
+            required_asset_names: Vec::new(),
+            forbid_audio: true,
+            forbid_placeholder_subtitles: false,
+            max_llm_calls: None,
+            min_subtitle_font_size: None,
+        };
+
+        // 音声クリップ自体がミュートされている場合は有効音声 0 件となり forbid_audio に合格する
+        if let Some(ClipKind::Audio { audio, .. }) =
+            doc.layers[0].clips.get_mut(3).map(|c| &mut c.kind)
+        {
+            audio.muted = true;
+        } else {
+            return Err("expected audio clip at index 3".to_owned());
+        }
+        let muted_clip_report =
+            evaluate_baseline_scenario("s_muted_clip", &doc, targets.clone(), 0, 0, 0);
+        assert_eq!(muted_clip_report.measured.audio_clip_count, 0);
+        assert!(muted_clip_report.passed_required);
+
+        // レイヤー側がミュートされている場合も有効音声 0 件となり forbid_audio に合格する
+        if let Some(ClipKind::Audio { audio, .. }) =
+            doc.layers[0].clips.get_mut(3).map(|c| &mut c.kind)
+        {
+            audio.muted = false;
+        }
+        doc.layers[0].muted = true;
+        let muted_layer_report =
+            evaluate_baseline_scenario("s_muted_layer", &doc, targets, 0, 0, 0);
+        assert_eq!(muted_layer_report.measured.audio_clip_count, 0);
+        assert!(muted_layer_report.passed_required);
         Ok(())
     }
 }
