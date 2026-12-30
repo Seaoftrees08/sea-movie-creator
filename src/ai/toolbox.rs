@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
+use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
 use crate::ai::context_builder::build_timeline_context;
 use crate::ai::media_inspector::{
@@ -22,6 +23,7 @@ use crate::ai::provider::{
     AgentRuntimeSettings, AiAgentTurnRequest, AiContentPart, AiError, AiProvider, AiTokenUsage,
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
+use crate::ai::timeline_query::execute_query_timeline_clips;
 use crate::ai::vision_audit::execute_audit_timeline_slides;
 use crate::core::time::FrameIndex;
 use crate::timeline::command::EditCommand;
@@ -258,10 +260,13 @@ impl HostToolRegistry {
         let mut reg = Self::new();
         reg.register(Box::new(GetCapabilitiesTool));
         reg.register(Box::new(GetTimelineSummaryTool));
+        reg.register(Box::new(QueryTimelineClipsTool));
         reg.register(Box::new(InspectMediaFolderTool));
         reg.register(Box::new(InspectImagesVisionTool));
         reg.register(Box::new(AuditTimelineSlidesTool));
         reg.register(Box::new(CompileMovieBlueprintTool));
+        reg.register(Box::new(BatchUpdateSubtitlesTool));
+        reg.register(Box::new(BatchUpdateClipsTool));
         reg.register(Box::new(ApplyDraftEditCommandTool));
         reg.register(Box::new(ResetDraftToLiveTool));
         reg.register(Box::new(ValidateDraftPlanTool));
@@ -1100,6 +1105,98 @@ impl AgentTool for CompileMovieBlueprintTool {
             "summary": compiled.summary,
             "pending_command_count": ctx.sandbox.pending_command_count(),
         }))
+    }
+}
+
+struct QueryTimelineClipsTool;
+
+impl AgentTool for QueryTimelineClipsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "query_timeline_clips".to_owned(),
+            category: "inspection".to_owned(),
+            description: "Vision API を使わずにタイムライン上の全クリップ／字幕を検索・集計します（文字サイズ・縁取り幅・正規表現・時間範囲フィルタ対応）。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["all", "subtitle", "image", "video", "audio"], "default": "all" },
+                    "layer_ids": { "type": "array", "items": { "type": "string" } },
+                    "layer_names": { "type": "array", "items": { "type": "string" } },
+                    "clip_ids": { "type": "array", "items": { "type": "string" } },
+                    "name_contains": { "type": "string" },
+                    "text_contains": { "type": "string" },
+                    "text_regex": { "type": "string" },
+                    "font_size_lt": { "type": "number" },
+                    "outline_width_lt": { "type": "number" },
+                    "time_range_frames": {
+                        "type": "object",
+                        "properties": { "start": { "type": "integer", "minimum": 0 }, "end": { "type": "integer", "minimum": 1 } },
+                        "required": ["start", "end"]
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_query_timeline_clips(args, ctx)
+    }
+}
+
+struct BatchUpdateSubtitlesTool;
+
+impl AgentTool for BatchUpdateSubtitlesTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "batch_update_subtitles".to_owned(),
+            category: "timeline".to_owned(),
+            description: "条件に一致する複数の字幕クリップのスタイル（文字サイズ・最小/最大クランプ・フォント・文字色・縁取り色/太さ・揃え・座標・不透明度）とテキスト置換（部分一致/正規表現/トリム）を 1 バッチで決定論適用し、post_check 定量検証サマリを返します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filter": { "type": "object" },
+                    "style": { "type": "object" },
+                    "text_transforms": { "type": "array", "items": { "type": "object" } },
+                    "allow_empty_text": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_batch_update_subtitles(args, ctx)
+    }
+}
+
+struct BatchUpdateClipsTool;
+
+impl AgentTool for BatchUpdateClipsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "batch_update_clips".to_owned(),
+            category: "timeline".to_owned(),
+            description: "条件に一致する複数クリップ（画像・動画・音声・字幕）の共通パラメータ（座標・拡大率・回転/相対回転・不透明度・色調・音量・パン・ミュート）を 1 バッチで決定論更新します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filter": { "type": "object" },
+                    "patch": { "type": "object" },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_batch_update_clips(args, ctx)
     }
 }
 

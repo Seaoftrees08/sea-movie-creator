@@ -2,6 +2,7 @@
 
 pub mod agent_host;
 pub mod blueprint;
+pub mod bulk_edit;
 pub mod capabilities;
 pub mod context_builder;
 pub mod mcp_server;
@@ -13,5 +14,6 @@ pub mod providers;
 pub mod quality_baseline;
 pub mod session_store;
 pub mod settings;
+pub mod timeline_query;
 pub mod toolbox;
 pub mod vision_audit;
