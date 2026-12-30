@@ -10,6 +10,7 @@ mod q5_review;
 mod q6_assets;
 mod q7_audio_sync;
 mod q8_reference_style;
+mod q9_video_scenes;
 
 use std::collections::BTreeMap;
 use std::fs;

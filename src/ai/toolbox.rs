@@ -46,6 +46,7 @@ use crate::ai::style_pack::{
     ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
 };
 use crate::ai::timeline_query::execute_query_timeline_clips;
+use crate::ai::video_scenes::{DetectVideoScenesArgs, execute_detect_video_scenes};
 use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
 use crate::timeline::command::EditCommand;
@@ -418,6 +419,7 @@ impl HostToolRegistry {
         reg.register(Box::new(AlignCutsToBeatsTool));
         reg.register(Box::new(ApplyAudioDuckingTool));
         reg.register(Box::new(AnalyzeReferenceVideoTool));
+        reg.register(Box::new(DetectVideoScenesTool));
         reg
     }
 
@@ -1923,6 +1925,32 @@ impl AgentTool for AnalyzeReferenceVideoTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_analyze_reference_video(args, ctx)
+    }
+}
+
+struct DetectVideoScenesTool;
+
+impl AgentTool for DetectVideoScenesTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(DetectVideoScenesArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "detect_video_scenes".to_owned(),
+            category: "analysis".to_owned(),
+            description: "動画アセットの指定範囲からシーン境界候補・代表コマ時刻・動きエネルギーを検出します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_detect_video_scenes(args, ctx)
     }
 }
 

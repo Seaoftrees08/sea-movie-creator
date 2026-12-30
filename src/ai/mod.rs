@@ -24,4 +24,5 @@ pub mod story_plan;
 pub mod style_pack;
 pub mod timeline_query;
 pub mod toolbox;
+pub mod video_scenes;
 pub mod vision_audit;
