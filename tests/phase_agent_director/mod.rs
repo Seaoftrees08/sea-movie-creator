@@ -5,6 +5,7 @@ mod q0_baseline;
 mod q1_requirements;
 mod q2_knowledge;
 mod q3_storyboard;
+mod q4_design;
 
 use std::collections::BTreeMap;
 use std::fs;

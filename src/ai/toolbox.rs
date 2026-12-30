@@ -29,6 +29,9 @@ use crate::ai::provider::{
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
 use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
+use crate::ai::style_pack::{
+    ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
+};
 use crate::ai::timeline_query::execute_query_timeline_clips;
 use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
@@ -392,6 +395,8 @@ impl HostToolRegistry {
         reg.register(Box::new(VerifyUserRequirementsTool));
         reg.register(Box::new(SearchEditingKnowledgeTool));
         reg.register(Box::new(CompileStoryPlanTool));
+        reg.register(Box::new(GetStylePresetTool));
+        reg.register(Box::new(ApplySceneLayoutTool));
         reg
     }
 
@@ -1634,6 +1639,58 @@ impl AgentTool for CompileStoryPlanTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_compile_story_plan(args, ctx)
+    }
+}
+
+struct GetStylePresetTool;
+
+impl AgentTool for GetStylePresetTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(GetStylePresetArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "get_style_preset".to_owned(),
+            category: "design".to_owned(),
+            description: "同梱のスタイルパック（012 互換 3 種＋Q4 追加 3 種）と対応レイアウト一覧を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_get_style_preset(args, ctx)
+    }
+}
+
+struct ApplySceneLayoutTool;
+
+impl AgentTool for ApplySceneLayoutTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(ApplySceneLayoutArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "apply_scene_layout".to_owned(),
+            category: "design".to_owned(),
+            description: "対象クリップへスタイルパック・レイアウト（全画面／左右分割／余白額縁／複数写真グリッド）と実フォント計測に基づく字幕フィット配置を適用します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_apply_scene_layout(args, ctx)
     }
 }
 
