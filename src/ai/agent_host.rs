@@ -1303,7 +1303,9 @@ fn handle_follow_up_msg(
     }
     state.turn_step_count = 0;
     state.turn_tool_call_count = 0;
-    state.sandbox = DraftSandbox::new(payload.base_document);
+    state
+        .sandbox
+        .rebase_to_live_preserving_locks(payload.base_document);
     if !payload.attached_folders.is_empty() {
         let mut combined = state.attached_folders_raw.clone();
         combined.extend(payload.attached_folders.iter().cloned());

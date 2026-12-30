@@ -804,10 +804,8 @@ pub fn execute_apply_scene_layout(
     let parsed: ApplySceneLayoutArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid apply_scene_layout arguments: {e}"))?;
 
-    let fingerprint = format!(
-        "apply_scene_layout::{}",
-        serde_json::to_string(args).map_err(|e| e.to_string())?
-    );
+    let fingerprint =
+        crate::ai::toolbox::DraftSandbox::operation_fingerprint("apply_scene_layout", args)?;
     if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
         "apply_scene_layout",
         parsed.operation_id.as_deref(),

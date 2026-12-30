@@ -880,6 +880,43 @@ pub fn compile_story_plan_to_edit_command(
     existing_scene_clip_map: &HashMap<String, Vec<String>>,
     target_scene_ids: Option<&[String]>,
 ) -> Result<CompiledStoryPlanResult, StoryPlanError> {
+    let empty_chapters = HashSet::new();
+    let empty_subs = HashMap::new();
+    let empty_assets = HashMap::new();
+    compile_story_plan_to_edit_command_with_locks(
+        doc,
+        plan,
+        scope,
+        confirmed_brief,
+        existing_scene_clip_map,
+        target_scene_ids,
+        &empty_chapters,
+        &empty_subs,
+        &empty_assets,
+    )
+}
+
+/// ホスト保有のロック台帳を厳密適用して絵コンテ計画を `EditCommand::Batch` へコンパイルする。
+///
+/// # Errors
+///
+/// 入力検証エラー、ロック違反、禁止素材違反、存在しない素材または対象シーン時にエラーを返す。
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::implicit_hasher
+)]
+pub fn compile_story_plan_to_edit_command_with_locks(
+    doc: &ProjectDocument,
+    plan: &StoryPlan,
+    scope: Option<&AllowedFolderScope>,
+    confirmed_brief: Option<&CreativeBrief>,
+    existing_scene_clip_map: &HashMap<String, Vec<String>>,
+    target_scene_ids: Option<&[String]>,
+    host_locked_chapters: &HashSet<String>,
+    host_locked_scene_subtitles: &HashMap<String, String>,
+    host_locked_scene_assets: &HashMap<String, Vec<String>>,
+) -> Result<CompiledStoryPlanResult, StoryPlanError> {
     if !plan.target_duration_seconds.is_finite()
         || plan.target_duration_seconds <= 0.0
         || plan.target_duration_seconds > MAX_TARGET_DURATION_SECONDS
@@ -966,6 +1003,7 @@ pub fn compile_story_plan_to_edit_command(
         });
     }
 
+    let mut deferred_removals: Vec<String> = Vec::new();
     for (idx, ((chapter, scene), slot)) in flat.iter().zip(slots.iter()).enumerate() {
         let should_build = target_filter
             .as_ref()
@@ -998,11 +1036,23 @@ pub fn compile_story_plan_to_edit_command(
             continue;
         }
 
-        if target_filter.is_some() && chapter.locked {
+        if (target_filter.is_some() && chapter.locked)
+            || host_locked_chapters.contains(&chapter.chapter_id)
+        {
             return Err(StoryPlanError::LockedSceneViolation(format!(
                 "chapter `{}` is locked",
                 chapter.chapter_id
             )));
+        }
+
+        if let Some(locked_text) = host_locked_scene_subtitles.get(&scene.scene_id) {
+            let next_trimmed = scene.subtitle.as_deref().map(str::trim);
+            if next_trimmed != Some(locked_text.trim()) {
+                return Err(StoryPlanError::LockedSceneViolation(format!(
+                    "scene `{}` subtitle is locked by host and cannot be changed or cleared",
+                    scene.scene_id
+                )));
+            }
         }
 
         if confirmed_brief.is_some_and(|b| b.forbid_simultaneous_photos)
@@ -1033,9 +1083,10 @@ pub fn compile_story_plan_to_edit_command(
         let next_asset_ids: Vec<String> = resolved_assets.iter().map(|r| r.3.clone()).collect();
 
         // 全体・部分いずれの再コンパイルでも既存クリップのロック検証・差分削除を行う（手動削除済み ID は安全スキップ）
-        let mut preserved_subtitle_id: Option<String> = None;
+        let mut preserved_subtitle: Option<(String, SubtitleProperties)> = None;
         let mut existing_image_asset_ids: Vec<String> = Vec::new();
-        let mut existing_scene_bounds: Option<(u64, u64)> = None;
+        let mut existing_image_bounds: Option<(u64, u64)> = None;
+        let mut existing_subtitle_bounds: Option<(u64, u64)> = None;
         let mut old_clips_to_remove: Vec<String> = Vec::new();
         if let Some(old_ids) = existing_scene_clip_map.get(&scene.scene_id) {
             for old_id in old_ids {
@@ -1044,9 +1095,6 @@ pub fn compile_story_plan_to_edit_command(
                 };
                 let cs = existing_clip.timeline_start.get();
                 let ce = cs.saturating_add(existing_clip.duration.get());
-                existing_scene_bounds = Some(
-                    existing_scene_bounds.map_or((cs, ce), |(ps, pe)| (ps.min(cs), pe.max(ce))),
-                );
                 let is_brief_protected_clip = confirmed_brief.is_some_and(|b| {
                     b.manual_protection
                         .protected_clip_ids
@@ -1059,26 +1107,35 @@ pub fn compile_story_plan_to_edit_command(
                     )));
                 }
                 if let ClipKind::Subtitle(sub) = &existing_clip.kind {
+                    existing_subtitle_bounds = Some(
+                        existing_subtitle_bounds
+                            .map_or((cs, ce), |(ps, pe)| (ps.min(cs), pe.max(ce))),
+                    );
                     let is_brief_protected_sub = confirmed_brief.is_some_and(|b| {
                         b.manual_protection
                             .protected_subtitle_texts
                             .iter()
                             .any(|t| !t.trim().is_empty() && t.trim() == sub.text.trim())
                     });
-                    if scene.subtitle_locked || is_brief_protected_sub {
-                        if scene
-                            .subtitle
-                            .as_deref()
-                            .is_some_and(|next| next.trim() != sub.text.trim())
-                        {
+                    if scene.subtitle_locked
+                        || host_locked_scene_subtitles.contains_key(&scene.scene_id)
+                        || is_brief_protected_sub
+                    {
+                        if scene.subtitle.as_deref().map(str::trim) != Some(sub.text.trim()) {
                             return Err(StoryPlanError::LockedSceneViolation(format!(
                                 "scene `{}` subtitle is locked and cannot be changed",
                                 scene.scene_id
                             )));
                         }
-                        preserved_subtitle_id = Some(old_id.clone());
+                        // 章入替・尺変更時に旧位置で衝突しないよう、プロパティ保持のまま再配置する
+                        preserved_subtitle = Some((old_id.clone(), sub.clone()));
+                        deferred_removals.push(old_id.clone());
                         continue;
                     }
+                } else {
+                    existing_image_bounds = Some(
+                        existing_image_bounds.map_or((cs, ce), |(ps, pe)| (ps.min(cs), pe.max(ce))),
+                    );
                 }
                 if let ClipKind::Image { asset_id, .. } = &existing_clip.kind {
                     existing_image_asset_ids.push(asset_id.as_str().to_owned());
@@ -1088,6 +1145,15 @@ pub fn compile_story_plan_to_edit_command(
         }
 
         // asset_locked は実際の素材集合が変化した場合のみ拒否し、字幕のみの再生成は許容する
+        if let Some(host_assets) = host_locked_scene_assets.get(&scene.scene_id)
+            && !host_assets.is_empty()
+            && *host_assets != next_asset_ids
+        {
+            return Err(StoryPlanError::LockedSceneViolation(format!(
+                "scene `{}` asset is locked by host and cannot be changed",
+                scene.scene_id
+            )));
+        }
         if scene.asset_locked
             && !existing_image_asset_ids.is_empty()
             && existing_image_asset_ids != next_asset_ids
@@ -1098,21 +1164,31 @@ pub fn compile_story_plan_to_edit_command(
             )));
         }
 
-        for old_id in old_clips_to_remove {
-            let cid =
-                ClipId::new(old_id).map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
-            commands.push(EditCommand::RemoveClip {
-                clip_id: ClipRef::Id(cid),
-            });
-        }
+        deferred_removals.extend(old_clips_to_remove);
 
-        // 部分再生成時は非対象シーンとの衝突・ギャップを避けるため既存枠を保持する
+        // 部分再生成時は画像クロスフェード枠と字幕枠を分離し、非最終シーンの字幕衝突を防ぐ
         let (eff_clip_start, eff_clip_dur, eff_slot_start, eff_slot_frames) = if target_filter
             .is_some()
-            && let Some((bs, be)) = existing_scene_bounds
-            && be > bs
+            && let Some((img_s, img_e)) = existing_image_bounds
+            && img_e > img_s
         {
-            (bs, be - bs, bs, be - bs)
+            let (sub_s, sub_e) = if let Some((ss, se)) = existing_subtitle_bounds
+                && se > ss
+            {
+                (ss, se)
+            } else {
+                let next_scene_start = existing_scene_clip_map
+                    .iter()
+                    .filter(|(sid, _)| *sid != &scene.scene_id)
+                    .flat_map(|(_, ids)| ids.iter())
+                    .filter_map(|id| find_clip_by_id(doc, id))
+                    .map(|(_, c)| c.timeline_start.get())
+                    .filter(|&st| st > img_s)
+                    .min();
+                let capped_end = next_scene_start.map_or(img_e, |ns| img_e.min(ns));
+                (img_s, capped_end.max(img_s.saturating_add(1)))
+            };
+            (img_s, img_e - img_s, sub_s, sub_e - sub_s)
         } else {
             (
                 slot.clip_start_frame,
@@ -1188,7 +1264,30 @@ pub fn compile_story_plan_to_edit_command(
             clip_ids.push(cid_str);
         }
 
-        if let Some(keep_id) = preserved_subtitle_id {
+        if let Some((keep_id, kept_props)) = preserved_subtitle {
+            let sub_layer = find_or_create_layer_ref(
+                doc,
+                "l_sp_sub",
+                "Story Subtitles",
+                &mut created_layers,
+                &mut commands,
+            )?;
+            let sub_cid = ClipId::new(keep_id.clone())
+                .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
+            commands.push(EditCommand::AddClip {
+                temp_id: None,
+                id: Some(sub_cid),
+                layer_id: sub_layer,
+                clip: Box::new(NewClipSpec {
+                    name: format!("Sub: {}", scene.scene_id),
+                    timeline_start: FrameIndex::new(eff_slot_start),
+                    duration: slot_fc,
+                    effect_offset_frames: 0,
+                    effect_duration_frames: None,
+                    midpoints: Vec::new(),
+                    kind: NewClipKind::Subtitle(kept_props),
+                }),
+            });
             clip_ids.push(keep_id);
         } else if let Some(ref text) = scene.subtitle
             && !text.trim().is_empty()
@@ -1238,28 +1337,47 @@ pub fn compile_story_plan_to_edit_command(
         });
     }
 
-    // 全体再コンパイル時に削除されたシーンの既存クリップを除去する
+    // 全体再コンパイル時に削除されたシーンのロック保護を確認し、未保護クリップを除去する
     if target_filter.is_none() {
-        let mut stale_removals = Vec::new();
         for (old_scene_id, old_ids) in existing_scene_clip_map {
             if !seen_ids.contains(old_scene_id.as_str()) {
+                if host_locked_scene_subtitles.contains_key(old_scene_id)
+                    || host_locked_scene_assets.contains_key(old_scene_id)
+                {
+                    return Err(StoryPlanError::LockedSceneViolation(format!(
+                        "cannot remove locked scene `{old_scene_id}` during full recompile"
+                    )));
+                }
                 for old_id in old_ids {
-                    if find_clip_by_id(doc, old_id).is_some() {
-                        stale_removals.push(old_id.clone());
+                    if let Some((_, existing_clip)) = find_clip_by_id(doc, old_id) {
+                        let is_brief_protected_clip = confirmed_brief.is_some_and(|b| {
+                            b.manual_protection
+                                .protected_clip_ids
+                                .iter()
+                                .any(|pid| pid == old_id)
+                        });
+                        let is_brief_protected_sub = if let ClipKind::Subtitle(sub) =
+                            &existing_clip.kind
+                        {
+                            confirmed_brief.is_some_and(|b| {
+                                b.manual_protection
+                                    .protected_subtitle_texts
+                                    .iter()
+                                    .any(|t| !t.trim().is_empty() && t.trim() == sub.text.trim())
+                            })
+                        } else {
+                            false
+                        };
+                        if is_brief_protected_clip || is_brief_protected_sub {
+                            return Err(StoryPlanError::LockedSceneViolation(format!(
+                                "cannot remove protected clip `{old_id}` in scene `{old_scene_id}`"
+                            )));
+                        }
+                        deferred_removals.push(old_id.clone());
                     }
                 }
                 scene_clip_map.remove(old_scene_id);
             }
-        }
-        for old_id in stale_removals {
-            let cid =
-                ClipId::new(old_id).map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
-            commands.insert(
-                0,
-                EditCommand::RemoveClip {
-                    clip_id: ClipRef::Id(cid),
-                },
-            );
         }
 
         // BGM 指定時は AudioPolicy を検証して拒否する
@@ -1276,6 +1394,23 @@ pub fn compile_story_plan_to_edit_command(
                 "BGM is forbidden by confirmed CreativeBrief audio_policy".to_owned(),
             ));
         }
+    }
+
+    // すべての削除コマンドを先頭へまとめてから追加を実行し、章入替・再配置時の衝突を防ぐ
+    if !deferred_removals.is_empty() {
+        let mut removed_seen = HashSet::new();
+        let mut prefix_removals = Vec::with_capacity(deferred_removals.len());
+        for old_id in deferred_removals {
+            if removed_seen.insert(old_id.clone()) {
+                let cid = ClipId::new(old_id)
+                    .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
+                prefix_removals.push(EditCommand::RemoveClip {
+                    clip_id: ClipRef::Id(cid),
+                });
+            }
+        }
+        prefix_removals.extend(commands);
+        commands = prefix_removals;
     }
 
     let summary = format!(
@@ -1304,10 +1439,8 @@ pub fn execute_compile_story_plan(
     let parsed: CompileStoryPlanArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid compile_story_plan arguments: {e}"))?;
 
-    let fingerprint = format!(
-        "compile_story_plan::{}",
-        serde_json::to_string(args).map_err(|e| e.to_string())?
-    );
+    let fingerprint =
+        crate::ai::toolbox::DraftSandbox::operation_fingerprint("compile_story_plan", args)?;
     if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
         "compile_story_plan",
         parsed.operation_id.as_deref(),
@@ -1349,13 +1482,16 @@ pub fn execute_compile_story_plan(
         }
     }
 
-    let compiled = compile_story_plan_to_edit_command(
+    let compiled = compile_story_plan_to_edit_command_with_locks(
         ctx.sandbox.draft_document(),
         &enforced_plan,
         Some(ctx.folder_scope),
         ctx.confirmed_brief,
         ctx.sandbox.scene_clip_map(),
         parsed.target_scene_ids.as_deref(),
+        ctx.sandbox.locked_chapters(),
+        ctx.sandbox.locked_scene_subtitles(),
+        ctx.sandbox.locked_scene_assets(),
     )
     .map_err(|e| e.to_string())?;
 

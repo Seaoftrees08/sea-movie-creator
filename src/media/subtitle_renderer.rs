@@ -144,6 +144,28 @@ impl Default for SubtitleRenderer {
     }
 }
 
+/// 字幕折り返し幅の共通正規化ヘルパー（`compositor` / `surface_bridge` / `canvas_ops` / `quality_review` で共有）。
+#[must_use]
+pub fn effective_subtitle_wrap_width(sub: &SubtitleProperties, canvas_w: u32) -> u32 {
+    sub.max_width_px
+        .map_or_else(|| canvas_w.clamp(64, 4096), |w| w.clamp(64, 4096))
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3000..=0x303F
+                | 0x3040..=0x309F
+                | 0x30A0..=0x30FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFFEF
+        )
+    })
+}
+
 impl SubtitleRenderer {
     /// システムフォントおよびローカルキャッシュ済みフォントを読み込んだ新しい字幕レンダラを生成する。
     #[must_use]
@@ -280,10 +302,12 @@ impl SubtitleRenderer {
         borrowed.shape_until_scroll(true);
 
         let mut line_count = 0_usize;
+        let mut total_glyphs = 0_usize;
         let mut max_line_w = 0.0_f32;
         let mut max_bottom = 0.0_f32;
         for run in borrowed.layout_runs() {
             line_count += 1;
+            total_glyphs += run.glyphs.len();
             max_line_w = max_line_w.max(run.line_w);
             max_bottom = max_bottom.max(run.line_top + run.line_height);
         }
@@ -299,18 +323,20 @@ impl SubtitleRenderer {
             (max_bottom.ceil().max(line_height) as u32).saturating_add(pad * 2)
         };
 
-        // ヘッドレス Linux 等で CJK フォント欠落時に幅・行数が極端に縮むため、決定論的フロア推定で補正する
-        let (est_lines, est_w, est_h) =
-            estimate_subtitle_metrics_fallback(&sub.text, size_px, line_height, content_wrap_width);
-        let est_total_w = est_w.saturating_add(pad * 2);
-        let est_total_h = est_h.saturating_add(pad * 2);
-        if line_count == 0
-            || measured_height_px.saturating_mul(4) < est_total_h
-            || (measured_width_px.saturating_mul(4) < est_total_w && line_count < est_lines)
-        {
+        // ヘッドレス環境等で非空白テキストのグリフ解決に失敗した場合のみ決定論的フロア推定を使う
+        let has_visible_chars = sub.text.chars().any(|c| !c.is_whitespace());
+        let cjk_missing = contains_cjk(&sub.text) && max_line_w < size_px * 0.5;
+        if has_visible_chars && (line_count == 0 || total_glyphs == 0 || cjk_missing) {
+            let (est_lines, est_w, est_h) = estimate_subtitle_metrics_fallback(
+                &sub.text,
+                size_px,
+                line_height,
+                content_wrap_width,
+            );
             line_count = est_lines;
-            measured_width_px = est_total_w.min(wrap_width);
-            measured_height_px = est_total_h;
+            // 1 行折り返し不可時の幅超過を隠さないよう wrap_width でクランプしない
+            measured_width_px = est_w.saturating_add(pad * 2);
+            measured_height_px = est_h.saturating_add(pad * 2);
             fallback_used = true;
         }
 
@@ -348,13 +374,22 @@ impl SubtitleRenderer {
             return VideoFrameBuffer::solid_bgra8(2, 2, RgbaColor::TRANSPARENT);
         }
 
-        let size_px = font_size.clamp(6.0, 240.0);
+        let size_px = if font_size.is_finite() {
+            font_size.clamp(6.0, 240.0)
+        } else {
+            42.0
+        };
         let line_height = (size_px * 1.35).max(8.0);
         let wrap_width = max_width.clamp(64, 4096);
-        let outline_px = sub.outline_width.clamp(0.0, 16.0);
+        let outline_px = if sub.outline_width.is_finite() {
+            sub.outline_width.clamp(0.0, 16.0)
+        } else {
+            0.0
+        };
         let pad = outline_pad_px(outline_px);
+        let content_wrap_width = wrap_width.saturating_sub(pad.saturating_mul(2)).max(32);
 
-        let raster = self.rasterize_text_glyphs(sub, size_px, line_height, wrap_width, pad);
+        let raster = self.rasterize_text_glyphs(sub, size_px, line_height, content_wrap_width, pad);
         let Some(bounds) = raster.bounds else {
             return VideoFrameBuffer::solid_bgra8(2, 2, RgbaColor::TRANSPARENT);
         };

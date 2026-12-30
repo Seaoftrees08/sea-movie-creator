@@ -408,7 +408,8 @@ pub fn clip_source_dimensions(
                 .evaluate(eval_ctx)
                 .unwrap_or(48.0)
                 .clamp(8.0, 400.0) as f32;
-            let max_width = proj_w.clamp(128, 3840);
+            let max_width =
+                crate::media::subtitle_renderer::effective_subtitle_wrap_width(sub, proj_w);
             let frame = render_subtitle_cached(sub, font_size, max_width);
             Some((frame.width.max(1), frame.height.max(1)))
         }

@@ -275,6 +275,14 @@ pub fn composite_render_scene_cpu(
         } else {
             1.0
         };
+        let hue_rad = if item.visual.hue_deg.is_finite() {
+            item.visual.hue_deg.to_radians()
+        } else {
+            0.0
+        };
+        let cos_h = hue_rad.cos();
+        let sin_h = hue_rad.sin();
+        let has_hue = hue_rad.abs() > 1e-4;
         let inv_gamma = if item.visual.gamma.is_finite() && item.visual.gamma > 0.0 {
             1.0 / item.visual.gamma.clamp(0.05, 5.0)
         } else {
@@ -283,6 +291,7 @@ pub fn composite_render_scene_cpu(
         let has_color_adj = (brightness).abs() > 1e-4
             || (contrast - 1.0).abs() > 1e-4
             || (saturation - 1.0).abs() > 1e-4
+            || has_hue
             || (inv_gamma - 1.0).abs() > 1e-4;
 
         for oy in min_y..=max_y {
@@ -322,19 +331,37 @@ pub fn composite_render_scene_cpu(
                     )
                 };
                 if has_color_adj {
-                    sr = ((sr + brightness - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
-                    sg = ((sg + brightness - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
-                    sb = ((sb + brightness - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                    // layer_composite.wgsl と同一順序: brightness/contrast → saturation → hue → clamp → gamma
+                    sr = (sr + brightness - 0.5) * contrast + 0.5;
+                    sg = (sg + brightness - 0.5) * contrast + 0.5;
+                    sb = (sb + brightness - 0.5) * contrast + 0.5;
                     if (saturation - 1.0).abs() > 1e-4 {
                         let luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
-                        sr = (luma + (sr - luma) * saturation).clamp(0.0, 1.0);
-                        sg = (luma + (sg - luma) * saturation).clamp(0.0, 1.0);
-                        sb = (luma + (sb - luma) * saturation).clamp(0.0, 1.0);
+                        sr = luma + (sr - luma) * saturation;
+                        sg = luma + (sg - luma) * saturation;
+                        sb = luma + (sb - luma) * saturation;
                     }
+                    if has_hue {
+                        // Rodrigues 回転（軸 k = (1/√3, 1/√3, 1/√3)）
+                        const K: f64 = 0.577_350_27;
+                        let dot_k = K * (sr + sg + sb);
+                        let cx = K * (sb - sg);
+                        let cy = K * (sr - sb);
+                        let cz = K * (sg - sr);
+                        let nr = sr * cos_h + cx * sin_h + K * dot_k * (1.0 - cos_h);
+                        let ng = sg * cos_h + cy * sin_h + K * dot_k * (1.0 - cos_h);
+                        let nb = sb * cos_h + cz * sin_h + K * dot_k * (1.0 - cos_h);
+                        sr = nr;
+                        sg = ng;
+                        sb = nb;
+                    }
+                    sr = sr.clamp(0.0, 1.0);
+                    sg = sg.clamp(0.0, 1.0);
+                    sb = sb.clamp(0.0, 1.0);
                     if (inv_gamma - 1.0).abs() > 1e-4 {
-                        sr = sr.powf(inv_gamma).clamp(0.0, 1.0);
-                        sg = sg.powf(inv_gamma).clamp(0.0, 1.0);
-                        sb = sb.powf(inv_gamma).clamp(0.0, 1.0);
+                        sr = sr.powf(inv_gamma);
+                        sg = sg.powf(inv_gamma);
+                        sb = sb.powf(inv_gamma);
                     }
                 }
                 let db = f64::from(out.data[didx]) / 255.0;
@@ -478,7 +505,8 @@ fn build_clip_layer_item(
             let evaluated = evaluate_visual_or_default(&sub.visual, ctx);
             #[allow(clippy::cast_possible_truncation)]
             let font_size = sub.font_size.evaluate(ctx).unwrap_or(42.0).max(6.0) as f32;
-            let wrap_width = sub.max_width_px.unwrap_or(canvas_size.0).clamp(64, 3840);
+            let wrap_width =
+                super::subtitle_renderer::effective_subtitle_wrap_width(sub, canvas_size.0);
             let content_hash =
                 super::subtitle_renderer::subtitle_content_hash(sub, font_size, wrap_width);
             let buffer =
@@ -1306,6 +1334,52 @@ mod tests {
         // 中央付近は赤前景 (BGRA: 0, 0, 255, 255)
         let center_idx = (64 * 128 + 64) * 4;
         assert_eq!(&buf.data[center_idx..center_idx + 4], &[0, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_compositor_applies_hue_rotation() -> Result<(), String> {
+        let fg = VideoFrameBuffer::solid_bgra8(64, 64, RgbaColor::new(255, 0, 0, 255));
+        let mut visual = crate::media::visual_properties::EvaluatedVisual::from_components(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            crate::media::visual_properties::BlendMode::Normal,
+        );
+        visual.hue_deg = 120.0;
+        let quad_vertices = compute_layer_quad_ndc(64, 64, 64, 64, &visual);
+        let scene = RenderScene {
+            project_width: 64,
+            project_height: 64,
+            background_color: RgbaColor::BLACK,
+            layers: vec![RenderLayerItem {
+                cache_key: GpuTextureKey {
+                    asset_id: AssetId::new("a_hue").map_err(|e| e.to_string())?,
+                    frame_index: 0,
+                    width: 64,
+                    height: 64,
+                },
+                source_buffer: Arc::new(fg),
+                visual,
+                quad_vertices,
+                is_missing_placeholder: false,
+            }],
+            has_missing_media: false,
+        };
+        let buf = composite_render_scene_cpu(&scene, 64, 64);
+        let center_idx = (32 * 64 + 32) * 4;
+        let b = buf.data[center_idx];
+        let g = buf.data[center_idx + 1];
+        let r = buf.data[center_idx + 2];
+        assert!(
+            g > r && g > b,
+            "expected hue-rotated green, got rgb=({r},{g},{b})"
+        );
         Ok(())
     }
 }

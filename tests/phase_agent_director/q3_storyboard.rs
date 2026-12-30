@@ -260,5 +260,68 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
         &mut ctx_ng,
     );
     assert!(ng_res.is_err());
+
+    // 非最終シーン sc_1 のロック済み字幕変更は拒否され、字幕維持＋演出変更の部分再生成はクロスフェード衝突せず成功する
+    let mut sc1_blocked_plan = updated_plan.clone();
+    sc1_blocked_plan.chapters[0].scenes[0].subtitle = Some("ようこそ式典へ".to_owned());
+    let mut sc1_regen_plan = updated_plan.clone();
+    sc1_regen_plan.chapters[0].scenes[0].motion = KenBurnsMotion::Static;
+    let sc1_rev = sandbox.draft_revision();
+    {
+        let mut ctx_sc1 = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_llm,
+            cancelled: None,
+            on_progress: &mut on_progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        let blocked = registry.execute(
+            "compile_story_plan",
+            &json!({
+                "plan": sc1_blocked_plan,
+                "target_scene_ids": ["sc_1"],
+                "expected_draft_revision": sc1_rev
+            }),
+            &mut ctx_sc1,
+        );
+        assert!(blocked.is_err());
+
+        let sc1_resp = registry.execute(
+            "compile_story_plan",
+            &json!({
+                "plan": sc1_regen_plan,
+                "target_scene_ids": ["sc_1"],
+                "expected_draft_revision": sc1_rev,
+                "operation_id": "op_partial_sc1"
+            }),
+            &mut ctx_sc1,
+        )?;
+        assert_eq!(sc1_resp["applied_to_draft"].as_bool(), Some(true));
+
+        // 不正型の expected_draft_revision は黙殺せず明示エラーになること
+        let bad_rev = registry.execute(
+            "compile_story_plan",
+            &json!({
+                "plan": sc1_regen_plan,
+                "expected_draft_revision": -1
+            }),
+            &mut ctx_sc1,
+        );
+        assert!(bad_rev.is_err());
+    }
+
+    // フォローアップ再同期後もホスト側ロックと現存シーン対応表が保持されること
+    let live_doc = sandbox.draft_document().clone();
+    sandbox.rebase_to_live_preserving_locks(live_doc);
+    assert!(sandbox.locked_scene_subtitles().contains_key("sc_1"));
+    assert!(sandbox.scene_clip_map().contains_key("sc_1"));
     Ok(())
 }

@@ -372,7 +372,7 @@ pub fn detect_video_scenes_from_doc_in_project(
     let limit = args.max_sample_frames.clamp(2, 240);
     let span = effective_end - effective_start;
     let denom = u32::try_from(limit.saturating_sub(1)).unwrap_or(1).max(1);
-    let mut owned = Vec::with_capacity(limit);
+    let mut owned: Vec<(f64, VideoFrameBuffer)> = Vec::with_capacity(limit);
 
     for i in 0..limit {
         let idx = u32::try_from(i).unwrap_or(denom);
@@ -382,10 +382,13 @@ pub fn detect_video_scenes_from_doc_in_project(
             Ok(Some(f)) => {
                 if f.pts_seconds + 1e-6 >= effective_start && f.pts_seconds <= effective_end + 1e-6
                 {
-                    owned.push((
-                        f.pts_seconds.clamp(effective_start, effective_end),
-                        f.buffer,
-                    ));
+                    let clamped_pts = f.pts_seconds.clamp(effective_start, effective_end);
+                    if owned
+                        .last()
+                        .is_none_or(|(pt, _)| (clamped_pts - *pt).abs() > 1e-4)
+                    {
+                        owned.push((clamped_pts, f.buffer));
+                    }
                 }
             }
             Ok(None) => {}

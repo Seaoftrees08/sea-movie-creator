@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Write as _};
 use std::path::{Component, Path};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{ImageFormat, RgbaImage};
 use schemars::JsonSchema;
@@ -27,7 +28,7 @@ use crate::core::time::FrameIndex;
 use crate::media::compositor::{build_render_scene, composite_render_scene_cpu};
 use crate::media::decoder::VideoFrameBuffer;
 use crate::media::image_loader::load_image_file;
-use crate::media::subtitle_renderer::measure_subtitle_layout;
+use crate::media::subtitle_renderer::{effective_subtitle_wrap_width, measure_subtitle_layout};
 use crate::timeline::command::EditCommand;
 use crate::timeline::document::{AssetKind, Clip, ClipKind, ProjectDocument};
 use crate::timeline::serialization::resolve_existing_asset_path;
@@ -40,6 +41,8 @@ pub enum QualityIssueCategory {
     SubtitleOverlap,
     /// 字幕の安全領域はみ出し。
     SubtitleOverflow,
+    /// 指定フォント欠落等による推定メトリクスフォールバック。
+    SubtitleFontFallback,
     /// 字幕フォントサイズが最小推奨未満。
     SubtitleTooSmall,
     /// 字幕の読み速度が上限超過。
@@ -568,6 +571,24 @@ fn has_out_of_scope_diff(
     let a = collect_clip_map(after);
     for (id, (bl, bc)) in &b {
         if permitted_clip_ids.contains(id) {
+            // 違反クリップを非表示レイヤーへ移動して検査から隠蔽する変更を拒否する
+            if let Some((al, _)) = a.get(id)
+                && al != bl
+            {
+                let before_vis = before
+                    .layers
+                    .iter()
+                    .find(|l| l.id.as_str() == *bl)
+                    .is_some_and(|l| l.visible);
+                let after_vis = after
+                    .layers
+                    .iter()
+                    .find(|l| l.id.as_str() == *al)
+                    .is_some_and(|l| l.visible);
+                if before_vis && !after_vis {
+                    return true;
+                }
+            }
             continue;
         }
         match a.get(id) {
@@ -670,10 +691,7 @@ pub fn check_draft_quality(
     let mut subtitle_boxes: Vec<MeasuredSubtitleBox> = Vec::new();
 
     for layer in &doc.layers {
-        // 非表示レイヤーは視覚空白の隠蔽・誤違反を避けるため除外する
-        if !layer.visible {
-            continue;
-        }
+        let layer_visible = layer.visible;
         for clip in &layer.clips {
             if !clip_overlaps_range(clip, options.frame_range) {
                 continue;
@@ -687,22 +705,7 @@ pub fn check_draft_quality(
 
             match &clip.kind {
                 ClipKind::Image { .. } | ClipKind::Video { .. } => {
-                    visual_spans.push((start, end));
-                    if dur_sec + 1e-6 < min_image_sec {
-                        issues.push(QualityIssue {
-                            check_id: format!("clip_too_short:{}", clip.id),
-                            category: QualityIssueCategory::ClipTooShort,
-                            severity: QualitySeverity::Advisory,
-                            status: CheckStatus::Fail,
-                            target: Some(clip.id.as_str().to_owned()),
-                            frame: Some(start),
-                            expected: format!(">= {min_image_sec:.2}s"),
-                            actual: format!("{dur_sec:.2}s"),
-                            message: "画像・動画クリップの表示時間が短すぎます".to_owned(),
-                            suggested_action: "尺を延長するか隣接クリップと統合してください"
-                                .to_owned(),
-                        });
-                    }
+                    // 非表示・非ミュートレイヤーの動画音声は AudioMixer で再生されるため先に検査する
                     if let ClipKind::Video { audio: Some(a), .. } = &clip.kind
                         && !a.muted
                         && !layer.muted
@@ -720,6 +723,25 @@ pub fn check_draft_quality(
                             actual: format!("{gain:.1} dB"),
                             message: "動画音声のゲインが高めで音割れの可能性があります".to_owned(),
                             suggested_action: "gain_db を 0.0 dB 以下へ調整してください".to_owned(),
+                        });
+                    }
+                    if !layer_visible {
+                        continue;
+                    }
+                    visual_spans.push((start, end));
+                    if dur_sec + 1e-6 < min_image_sec {
+                        issues.push(QualityIssue {
+                            check_id: format!("clip_too_short:{}", clip.id),
+                            category: QualityIssueCategory::ClipTooShort,
+                            severity: QualitySeverity::Advisory,
+                            status: CheckStatus::Fail,
+                            target: Some(clip.id.as_str().to_owned()),
+                            frame: Some(start),
+                            expected: format!(">= {min_image_sec:.2}s"),
+                            actual: format!("{dur_sec:.2}s"),
+                            message: "画像・動画クリップの表示時間が短すぎます".to_owned(),
+                            suggested_action: "尺を延長するか隣接クリップと統合してください"
+                                .to_owned(),
                         });
                     }
                 }
@@ -813,14 +835,31 @@ pub fn check_draft_quality(
                         });
                     }
 
-                    if sub.text.trim().is_empty() {
+                    if sub.text.trim().is_empty() || !layer_visible {
                         continue;
                     }
 
-                    let sub_wrap_px = sub.max_width_px.unwrap_or(max_wrap_px).clamp(64, 4096);
+                    let sub_wrap_px = effective_subtitle_wrap_width(sub, max_wrap_px);
                     // f64 フォントサイズを cosmic-text 用 f32 へ変換
                     #[allow(clippy::cast_possible_truncation)]
                     let metrics = measure_subtitle_layout(sub, font_size as f32, sub_wrap_px);
+                    if metrics.fallback_used {
+                        issues.push(QualityIssue {
+                            check_id: format!("subtitle_font_fallback:{}", clip.id),
+                            category: QualityIssueCategory::SubtitleFontFallback,
+                            severity: QualitySeverity::Advisory,
+                            status: CheckStatus::Unknown,
+                            target: Some(clip.id.as_str().to_owned()),
+                            frame: Some(start),
+                            expected: format!("font `{}` resolved", metrics.requested_font_family),
+                            actual: "fallback metrics used".to_owned(),
+                            message: "字幕フォントが未解決のため推定メトリクスで計測しました"
+                                .to_owned(),
+                            suggested_action:
+                                "利用可能なローカルフォントを指定するかフォント配置を確認してください"
+                                    .to_owned(),
+                        });
+                    }
                     let half_w = f64::from(metrics.measured_width_px) * 0.5;
                     let half_h = f64::from(metrics.measured_height_px) * 0.5;
                     let sample_local = [0_u64, dur_f / 2, dur_f.saturating_sub(1)];
@@ -904,15 +943,20 @@ pub fn check_draft_quality(
             let b = &subtitle_boxes[j];
             let time_overlap = a.start < b.end && b.start < a.end;
             if time_overlap && boxes_intersect(a, b) {
+                let (first_id, second_id) = if a.clip_id <= b.clip_id {
+                    (&a.clip_id, &b.clip_id)
+                } else {
+                    (&b.clip_id, &a.clip_id)
+                };
                 issues.push(QualityIssue {
-                    check_id: format!("subtitle_overlap:{}:{}", a.clip_id, b.clip_id),
+                    check_id: format!("subtitle_overlap:{first_id}:{second_id}"),
                     category: QualityIssueCategory::SubtitleOverlap,
                     severity: QualitySeverity::Required,
                     status: CheckStatus::Fail,
-                    target: Some(format!("{},{}", a.clip_id, b.clip_id)),
+                    target: Some(format!("{first_id},{second_id}")),
                     frame: Some(a.start.max(b.start)),
                     expected: "重なりなし".to_owned(),
-                    actual: format!("{} と {} が同時刻に重なっています", a.clip_id, b.clip_id),
+                    actual: format!("{first_id} と {second_id} が同時刻に重なっています"),
                     message: "字幕クリップ同士が画面上で重なっています".to_owned(),
                     suggested_action: "字幕の Y 座標を分離するか表示時間をずらしてください"
                         .to_owned(),
@@ -1228,6 +1272,8 @@ fn load_asset_image_cached(
     }
 }
 
+static CONTACT_SHEET_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// ホスト管理外へのパストラバーサル・シンボリックリンク・既存ファイル上書きを拒否して PNG を保存する。
 ///
 /// # Errors
@@ -1266,13 +1312,35 @@ pub fn write_contact_sheet_safe(
             target_path.display()
         ));
     }
+    let seq = CONTACT_SHEET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sheet.png");
+    let tmp_path = target_path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(target_path)
-        .map_err(|e| format!("failed to create contact sheet PNG: {e}"))?;
-    file.write_all(png_bytes)
-        .map_err(|e| format!("failed to write contact sheet PNG: {e}"))
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create contact sheet temp PNG: {e}"))?;
+    if let Err(err) = file.write_all(png_bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write contact sheet PNG: {err}"));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        if target_path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            return Ok(());
+        }
+        return Err(format!("failed to finalize contact sheet PNG: {err}"));
+    }
+    Ok(())
 }
 
 /// CPU ソフトウェア合成を用いて下書き代表フレームのコンタクトシート PNG を生成する。
@@ -1280,15 +1348,45 @@ pub fn write_contact_sheet_safe(
 /// # Errors
 ///
 /// PNG エンコード失敗または一時ファイル保存エラー時にエラーを返す。
-// 代表フレーム抽出・キャッシュ参照・CPU 合成・タイル配置・PNG 出力を一貫処理するため許容
-#[allow(clippy::too_many_lines, clippy::implicit_hasher)]
+#[allow(clippy::implicit_hasher)]
 pub fn render_draft_contact_sheet(
     doc: &ProjectDocument,
     scene_clip_map: &HashMap<String, Vec<String>>,
     scope: Option<&AllowedFolderScope>,
     draft_revision: u64,
     options: &ContactSheetOptions,
-    mut cache: Option<&mut HashMap<CompositeFrameCacheKey, VideoFrameBuffer>>,
+    cache: Option<&mut HashMap<CompositeFrameCacheKey, Arc<VideoFrameBuffer>>>,
+) -> Result<ContactSheetResult, String> {
+    render_draft_contact_sheet_in_project(
+        doc,
+        scene_clip_map,
+        scope,
+        None,
+        draft_revision,
+        options,
+        cache,
+    )
+}
+
+/// プロジェクトルートを考慮して相対パス素材も解決しつつコンタクトシート PNG を生成する。
+///
+/// # Errors
+///
+/// PNG エンコード失敗または一時ファイル保存エラー時にエラーを返す。
+// 代表フレーム抽出・キャッシュ参照・CPU 合成・タイル配置・PNG 出力を一貫処理するため許容
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::implicit_hasher
+)]
+pub fn render_draft_contact_sheet_in_project(
+    doc: &ProjectDocument,
+    scene_clip_map: &HashMap<String, Vec<String>>,
+    scope: Option<&AllowedFolderScope>,
+    project_dir: Option<&Path>,
+    draft_revision: u64,
+    options: &ContactSheetOptions,
+    mut cache: Option<&mut HashMap<CompositeFrameCacheKey, Arc<VideoFrameBuffer>>>,
 ) -> Result<ContactSheetResult, String> {
     let tile_w = options.tile_width.clamp(160, 640);
     let tile_h = options.tile_height.clamp(90, 360);
@@ -1312,7 +1410,8 @@ pub fn render_draft_contact_sheet(
     let mut sheet_hasher = DefaultHasher::new();
 
     for (idx, (frame_idx, scene_id, reason)) in samples.into_iter().enumerate() {
-        let fingerprint = compute_frame_fingerprint(doc, frame_idx, tile_w, tile_h, scope, None);
+        let fingerprint =
+            compute_frame_fingerprint(doc, frame_idx, tile_w, tile_h, scope, project_dir);
         fingerprint.hash(&mut sheet_hasher);
         let key = CompositeFrameCacheKey {
             frame_index: frame_idx,
@@ -1323,21 +1422,28 @@ pub fn render_draft_contact_sheet(
         let (tile_buf, cache_hit) = if let Some(ref mut c) = cache
             && let Some(hit) = c.get(&key)
         {
-            (hit.clone(), true)
+            (Arc::clone(hit), true)
         } else {
             let mut lookup = |id: &AssetId, _src_frame: u64| {
-                load_asset_image_cached(doc, id, scope, None, &mut loaded_assets, &mut frame_errors)
+                load_asset_image_cached(
+                    doc,
+                    id,
+                    scope,
+                    project_dir,
+                    &mut loaded_assets,
+                    &mut frame_errors,
+                )
             };
             let scene = build_render_scene(doc, FrameIndex::new(frame_idx), &mut lookup);
             if scene.has_missing_media {
                 frame_errors.push("missing media placeholder rendered".to_owned());
             }
-            let rendered = composite_render_scene_cpu(&scene, tile_w, tile_h);
+            let rendered = Arc::new(composite_render_scene_cpu(&scene, tile_w, tile_h));
             // 失敗したフレームはキャッシュ汚染を防ぐため保存しない
             if frame_errors.is_empty()
                 && let Some(ref mut c) = cache
             {
-                c.insert(key, rendered.clone());
+                c.insert(key, Arc::clone(&rendered));
             }
             (rendered, false)
         };
@@ -1392,7 +1498,10 @@ pub fn render_draft_contact_sheet(
             .map_err(|e| format!("failed to create contact sheet temp dir: {e}"))?;
         let filename = format!("sheet_r{draft_revision}_{:016x}.png", sheet_hasher.finish());
         let out_path = managed_dir.join(filename);
-        if !out_path.exists() {
+        let already_valid = out_path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+        if !already_valid {
             write_contact_sheet_safe(&out_path, &png_bytes, &managed_dir)?;
         }
         Some(out_path.display().to_string())
@@ -1458,10 +1567,12 @@ pub fn execute_render_draft_contact_sheet(
     let doc_snap = ctx.sandbox.draft_document().clone();
     let scene_map_snap = ctx.sandbox.scene_clip_map().clone();
     let rev = ctx.sandbox.draft_revision();
-    let sheet = render_draft_contact_sheet(
+    let project_dir = ctx.project_dir;
+    let sheet = render_draft_contact_sheet_in_project(
         &doc_snap,
         &scene_map_snap,
         Some(ctx.folder_scope),
+        project_dir,
         rev,
         &options,
         Some(ctx.sandbox.composite_frame_cache_mut()),
@@ -1525,13 +1636,30 @@ pub fn find_new_required_quality_issues(
         })
         .map(|i| (i.category, i.target.as_deref()))
         .collect();
+    let base_clips = collect_clip_map(base_doc);
+    let preview_clips = collect_clip_map(preview_doc);
     after
         .issues
         .into_iter()
         .filter(|i| {
-            i.severity == QualitySeverity::Required
-                && i.category != QualityIssueCategory::BriefRequirementViolation
-                && !existing.contains(&(i.category, i.target.as_deref()))
+            if i.severity != QualitySeverity::Required
+                || i.category == QualityIssueCategory::BriefRequirementViolation
+            {
+                return false;
+            }
+            if !existing.contains(&(i.category, i.target.as_deref())) {
+                return true;
+            }
+            // 既存違反でも対象クリップが提案によって変更された場合は悪化・残存として検出する
+            let Some(ref target) = i.target else {
+                return false;
+            };
+            target
+                .split(',')
+                .any(|cid| match (base_clips.get(cid), preview_clips.get(cid)) {
+                    (Some((bl, bc)), Some((pl, pc))) => bl != pl || bc != pc,
+                    _ => true,
+                })
         })
         .collect()
 }

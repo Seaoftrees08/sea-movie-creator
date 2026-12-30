@@ -133,7 +133,8 @@ fn q5_tools_render_contact_sheet_with_cache_and_expose_schemas()
         "sc_1".to_owned(),
         vec!["c_img".to_owned(), "c_sub".to_owned()],
     );
-    let mut cache: HashMap<CompositeFrameCacheKey, VideoFrameBuffer> = HashMap::new();
+    let mut cache: HashMap<CompositeFrameCacheKey, std::sync::Arc<VideoFrameBuffer>> =
+        HashMap::new();
     let sheet_opts = ContactSheetOptions {
         max_frames: 4,
         tile_width: 320,

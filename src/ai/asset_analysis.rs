@@ -14,8 +14,10 @@ use serde_json::{Value, json};
 use crate::ai::creative_brief::{AssetRule, CreativeBrief};
 use crate::ai::media_inspector::AllowedFolderScope;
 use crate::ai::toolbox::ToolExecutionContext;
-use crate::media::decoder::{FramePixelFormat, VideoFrameBuffer};
-use crate::media::image_loader::{inspect_image_file, load_image_file};
+use crate::media::decoder::{
+    FramePixelFormat, VideoFrameBuffer, decode_oriented_dynamic_image_file,
+};
+use crate::media::image_loader::downscale_bgra8_if_needed;
 use crate::media::visual_properties::VisualProperties;
 use crate::timeline::document::{AssetKind, ProjectDocument};
 use crate::timeline::serialization::resolve_existing_asset_path;
@@ -416,6 +418,9 @@ fn fallback_anchor_from_regions(regions: &[NormalizedRect]) -> (f64, f64) {
     let mut sum_y = 0.0_f64;
     let mut weight = 0.0_f64;
     for r in regions {
+        if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+            continue;
+        }
         let area = (r.width.max(0.0) * r.height.max(0.0)).max(1e-6);
         sum_x += (r.x + r.width * 0.5) * area;
         sum_y += (r.y + r.height * 0.5) * area;
@@ -676,13 +681,29 @@ fn load_doc_image(
     } else {
         return Err(format!("file not found: {}", resolved.display()));
     };
-    let buf =
-        load_image_file(&safe_path, Some(640)).map_err(|e| format!("image decode failed: {e}"))?;
-    let (orig_w, orig_h) = match inspect_image_file(&safe_path) {
-        Ok(info) if info.width > 0 && info.height > 0 => (info.width, info.height),
-        _ => (buf.width, buf.height),
+    // 解析ツール経由の OOM を防ぐため media_inspector 相当の厳格なデコード上限を適用して 1 回で読み込む
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let dynamic = decode_oriented_dynamic_image_file(&safe_path, Some(limits))
+        .map_err(|e| format!("image decode failed: {e}"))?;
+    let orig_w = dynamic.width();
+    let orig_h = dynamic.height();
+    let rgba = dynamic.to_rgba8();
+    let mut bgra = rgba.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let full_buf = VideoFrameBuffer {
+        width: orig_w,
+        height: orig_h,
+        format: FramePixelFormat::Bgra8,
+        data: bgra,
     };
-    Ok((orig_w, orig_h, buf))
+    let proxy = downscale_bgra8_if_needed(full_buf, Some(640))
+        .map_err(|e| format!("image downscale failed: {e}"))?;
+    Ok((orig_w, orig_h, proxy))
 }
 
 /// 類似画像グルーピングを実行し、必須素材を保護しつつ未解析画像を個別に記録する。
@@ -813,6 +834,10 @@ pub fn execute_analyze_image_composition(
     let project_dir = ctx.project_dir;
     let target_ids = select_image_asset_ids(doc, &parsed.asset_ids);
     let mut facts = Vec::with_capacity(target_ids.len());
+    let mut motion_checks = Vec::new();
+    let canvas_w = doc.resolution.width.get();
+    let canvas_h = doc.resolution.height.get();
+    let fps = doc.fps;
 
     for aid in target_ids {
         match load_doc_image(doc, &aid, scope_guard, project_dir) {
@@ -822,6 +847,35 @@ pub fn execute_analyze_image_composition(
                     fact.width = orig_w;
                     fact.height = orig_h;
                     fact.aspect_ratio = f64::from(orig_w) / f64::from(orig_h);
+                }
+                if fact.analyzed && !fact.protected_regions.is_empty() {
+                    for layer in &doc.layers {
+                        for clip in &layer.clips {
+                            if let crate::timeline::document::ClipKind::Image {
+                                asset_id: clip_asset,
+                                visual,
+                            } = &clip.kind
+                                && clip_asset.as_str() == fact.asset_id
+                            {
+                                let check = check_subject_visibility_across_motion_with_timing(
+                                    fact.width,
+                                    fact.height,
+                                    canvas_w,
+                                    canvas_h,
+                                    visual,
+                                    clip.duration.get(),
+                                    clip.effect_offset_frames,
+                                    fps,
+                                    &fact.protected_regions,
+                                );
+                                motion_checks.push(json!({
+                                    "clip_id": clip.id.as_str(),
+                                    "asset_id": fact.asset_id,
+                                    "check": check,
+                                }));
+                            }
+                        }
+                    }
                 }
                 facts.push(fact);
             }
@@ -852,7 +906,7 @@ pub fn execute_analyze_image_composition(
         }
     }
 
-    Ok(json!({ "facts": facts }))
+    Ok(json!({ "facts": facts, "motion_checks": motion_checks }))
 }
 
 /// `find_similar_assets` ツールを実行する。
@@ -1009,6 +1063,15 @@ mod tests {
         assert!(res.clipped);
         assert!(res.clipped_at_frames.contains(&1));
         assert!(res.safe_fallback_anchor.0 > 0.0);
+
+        let nan_anchor = fallback_anchor_from_regions(&[NormalizedRect {
+            x: f64::NAN,
+            y: 0.2,
+            width: 0.3,
+            height: 0.3,
+        }]);
+        assert!(nan_anchor.0.is_finite() && nan_anchor.1.is_finite());
+        assert_eq!(nan_anchor, (0.0, 0.0));
         Ok(())
     }
 }

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,8 @@ pub struct EffectiveStylePreferences {
     pub overridden_by_brief: Vec<String>,
 }
 
+static PREF_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// 作品外漏れ防止付きの嗜好ストア。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreferenceStore {
@@ -196,17 +199,15 @@ impl PreferenceStore {
         {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp_name = format!(
-            ".{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("preferences.json")
-        );
-        let tmp_path = path.with_file_name(tmp_name);
+        let seq = PREF_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preferences.json");
+        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
         fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+        // Windows を含め remove_file を挟まず直接 rename で原子置換し、データ消失ウィンドウを排除する
         fs::rename(&tmp_path, path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             e.to_string()
@@ -503,14 +504,21 @@ pub fn analyze_reference_video_from_doc_in_project(
         .filter(|d| d.is_finite() && *d > 0.0)
         .or_else(|| meta_duration.filter(|d| d.is_finite() && *d > 0.0));
 
-    let mut owned_frames = Vec::with_capacity(limit);
+    let mut owned_frames: Vec<(f64, VideoFrameBuffer)> = Vec::with_capacity(limit);
     if let Some(dur) = total_dur {
         let denom = u32::try_from(limit.saturating_sub(1)).unwrap_or(1).max(1);
         for i in 0..limit {
             let idx = u32::try_from(i).unwrap_or(denom);
             let t = (dur * f64::from(idx) / f64::from(denom)).min((dur - 0.001).max(0.0));
             match decoder.decode_frame_at_seconds(t) {
-                Ok(Some(f)) => owned_frames.push((f.pts_seconds, f.buffer)),
+                Ok(Some(f)) => {
+                    if owned_frames
+                        .last()
+                        .is_none_or(|(pt, _)| (f.pts_seconds - *pt).abs() > 1e-4)
+                    {
+                        owned_frames.push((f.pts_seconds, f.buffer));
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => return Err(format!("failed to decode reference frame: {err}")),
             }
@@ -748,10 +756,11 @@ mod tests {
         assert_eq!(proj_a.style_id.as_deref(), Some("style_a"));
         assert_eq!(proj_a.seconds_per_slide, Some(5.0));
 
-        // JSON 形式が {"entries": [...]} でラウンドトリップすること
+        // JSON 形式が {"entries": [...]} でラウンドトリップし、上書き時に .tmp.* が残らないこと
         let tmp_dir =
             std::env::temp_dir().join(format!("sea_pref_roundtrip_{}", std::process::id()));
         let path = tmp_dir.join("prefs.json");
+        store.save_to_file(&path)?;
         store.save_to_file(&path)?;
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let parsed_val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -759,6 +768,12 @@ mod tests {
         let loaded = PreferenceStore::load_from_file(&path)?;
         assert_eq!(loaded.entries().len(), 1);
         assert_eq!(loaded.entries()[0].id, "shared_global");
+        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert_eq!(leftovers.len(), 0);
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }

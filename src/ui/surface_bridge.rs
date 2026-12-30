@@ -383,7 +383,10 @@ fn composite_single_clip(
             if let Ok(evaluated) = sub.visual.evaluate(ctx) {
                 #[allow(clippy::cast_possible_truncation)]
                 let font_size = sub.font_size.evaluate(ctx).unwrap_or(42.0).max(6.0) as f32;
-                let wrap_width = doc.resolution.width.get().clamp(128, 3840);
+                let wrap_width = crate::media::subtitle_renderer::effective_subtitle_wrap_width(
+                    sub,
+                    doc.resolution.width.get(),
+                );
                 let buffer = crate::media::subtitle_renderer::render_subtitle_cached(
                     sub, font_size, wrap_width,
                 );

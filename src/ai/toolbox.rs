@@ -112,7 +112,7 @@ pub struct DraftSandbox {
     locked_chapters: HashSet<String>,
     locked_scene_subtitles: HashMap<String, String>,
     locked_scene_assets: HashMap<String, Vec<String>>,
-    composite_frame_cache: HashMap<CompositeFrameCacheKey, VideoFrameBuffer>,
+    composite_frame_cache: HashMap<CompositeFrameCacheKey, Arc<VideoFrameBuffer>>,
 }
 
 impl DraftSandbox {
@@ -168,6 +168,16 @@ impl DraftSandbox {
             ));
         }
         Ok(())
+    }
+
+    /// ツール名＋引数 JSON から冪等フィンガープリントを生成する共通ヘルパー。
+    ///
+    /// # Errors
+    ///
+    /// 引数 JSON のシリアライズ失敗時にエラーを返す。
+    pub fn operation_fingerprint(tool_name: &str, args: &Value) -> Result<String, String> {
+        let serialized = serde_json::to_string(args).map_err(|e| e.to_string())?;
+        Ok(format!("{tool_name}::{serialized}"))
     }
 
     /// ツール名＋冪等操作 ID の重複・引数衝突を確認する。
@@ -264,7 +274,7 @@ impl DraftSandbox {
     /// 上限付きコンタクトシート合成フレームキャッシュへの可変参照を返す。
     pub fn composite_frame_cache_mut(
         &mut self,
-    ) -> &mut HashMap<CompositeFrameCacheKey, VideoFrameBuffer> {
+    ) -> &mut HashMap<CompositeFrameCacheKey, Arc<VideoFrameBuffer>> {
         if self.composite_frame_cache.len() > MAX_COMPOSITE_FRAME_CACHE_ENTRIES {
             self.composite_frame_cache.clear();
         }
@@ -297,6 +307,27 @@ impl DraftSandbox {
         self.locked_chapters.clear();
         self.locked_scene_subtitles.clear();
         self.locked_scene_assets.clear();
+        self.composite_frame_cache.clear();
+    }
+
+    /// フォローアップターン向けに、ホスト側ロック台帳と現存クリップ対応表を保持したままライブ文書へ再同期する。
+    pub fn rebase_to_live_preserving_locks(&mut self, live_doc: ProjectDocument) {
+        let live_clip_ids: HashSet<&str> = live_doc
+            .layers
+            .iter()
+            .flat_map(|l| l.clips.iter())
+            .map(|c| c.id.as_str())
+            .collect();
+        self.scene_clip_map.retain(|_, ids| {
+            ids.retain(|id| live_clip_ids.contains(id.as_str()));
+            !ids.is_empty()
+        });
+        self.base_doc = live_doc.clone();
+        self.draft_doc = live_doc;
+        self.dispatcher.clear_history();
+        self.accumulated_commands.clear();
+        self.draft_revision = 0;
+        self.applied_operations.clear();
         self.composite_frame_cache.clear();
     }
 
@@ -537,13 +568,21 @@ impl HostToolRegistry {
             return tool.execute(args, ctx);
         }
 
-        // DraftMutation 共通ミドルウェア: リプレイ優先 → 版検証 → スナップショット原子実行 → 記録
+        // DraftMutation 共通ミドルウェア: 型検証 → リプレイ優先 → 版検証 → スナップショット原子実行 → 記録
         let op_id = args.get("operation_id").and_then(Value::as_str);
-        let expected_rev = args.get("expected_draft_revision").and_then(Value::as_u64);
-        let fingerprint = format!(
-            "{name}::{}",
-            serde_json::to_string(args).map_err(|e| e.to_string())?
-        );
+        let expected_rev = match args.get("expected_draft_revision") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(
+                        "invalid expected_draft_revision: must be a non-negative integer"
+                            .to_owned(),
+                    );
+                }
+            },
+        };
+        let fingerprint = DraftSandbox::operation_fingerprint(name, args)?;
 
         if let Some(replayed) = ctx
             .sandbox

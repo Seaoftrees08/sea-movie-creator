@@ -515,6 +515,17 @@ fn touches_fixed_range(clip: &Clip, ranges: &[(u64, u64)]) -> bool {
     ranges.iter().any(|&(rs, re)| cs < re && rs < ce)
 }
 
+struct ClipTrack<'a> {
+    clip: &'a Clip,
+    layer_id: &'a str,
+    layer_locked: bool,
+    start: u64,
+    dur: u64,
+    video_source_in_sec: Option<f64>,
+    video_source_dur_sec: Option<f64>,
+    video_rate: f64,
+}
+
 /// 許容ずれ幅内で隣接カット境界を拍候補へ吸着させるバッチコマンドを生成する。
 ///
 /// 保護クリップ・`CreativeBrief` の固定区間は絶対に移動せず、結合後の総尺を厳密に保持します。
@@ -561,72 +572,141 @@ pub fn plan_cut_alignment_to_beats(
         });
     }
 
-    // 同一レイヤーおよび Q3 交互レイヤー双方の隣接視覚クリップを収集
-    let mut clip_state: HashMap<&str, (u64, u64)> = HashMap::new();
-    let mut visual_entries: Vec<(&Clip, &str, bool)> = Vec::new();
+    // クリップごとの更新後状態（累積 start/dur・Video の累積 source_in/元尺/速度）を追跡
+    let fps_f = doc.fps.as_f64().max(1.0);
+    let mut tracks: HashMap<&str, ClipTrack<'_>> = HashMap::new();
+    let mut all_layer_clips: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut unlocked_visual_by_layer: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut handled_pairs: HashSet<(&str, &str)> = HashSet::new();
+
     for layer in &doc.layers {
+        let mut layer_all = Vec::with_capacity(layer.clips.len());
+        let mut layer_visual = Vec::new();
         for clip in &layer.clips {
+            let (v_in, v_dur, v_rate) = if let ClipKind::Video {
+                asset_id: vid_asset_id,
+                source_in,
+                playback_rate,
+                ..
+            } = &clip.kind
+            {
+                let asset_dur = doc
+                    .assets
+                    .iter()
+                    .find(|a| a.id == *vid_asset_id)
+                    .and_then(|a| match a.kind {
+                        crate::timeline::document::AssetKind::Video {
+                            source_duration, ..
+                        } => Some(source_duration.as_seconds_f64()),
+                        _ => None,
+                    });
+                (
+                    Some(source_in.as_seconds_f64()),
+                    asset_dur,
+                    playback_rate.as_f64().max(0.001),
+                )
+            } else {
+                (None, None, 1.0)
+            };
+            tracks.insert(
+                clip.id.as_str(),
+                ClipTrack {
+                    clip,
+                    layer_id: layer.id.as_str(),
+                    layer_locked: layer.locked,
+                    start: clip.timeline_start.get(),
+                    dur: clip.duration.get(),
+                    video_source_in_sec: v_in,
+                    video_source_dur_sec: v_dur,
+                    video_rate: v_rate,
+                },
+            );
+            layer_all.push(clip.id.as_str());
             if matches!(clip.kind, ClipKind::Image { .. } | ClipKind::Video { .. }) {
-                clip_state.insert(
-                    clip.id.as_str(),
-                    (clip.timeline_start.get(), clip.duration.get()),
-                );
-                visual_entries.push((clip, layer.id.as_str(), layer.locked));
+                layer_visual.push(clip.id.as_str());
             }
         }
+        all_layer_clips.insert(layer.id.as_str(), layer_all);
+        if !layer.locked && !layer_visual.is_empty() {
+            layer_visual.sort_by_key(|cid| tracks.get(cid).map_or(0, |t| t.start));
+            unlocked_visual_by_layer.push((layer.id.as_str(), layer_visual));
+        }
     }
-    visual_entries.sort_by_key(|(c, _, _)| (c.timeline_start.get(), c.id.as_str()));
 
-    for pair in visual_entries.windows(2) {
-        let (prev, prev_layer_id, prev_locked) = pair[0];
-        let (next, next_layer_id, next_locked) = pair[1];
-        let Some(&(prev_start, prev_dur)) = clip_state.get(prev.id.as_str()) else {
-            continue;
+    let check_video_bounds = |tr: &ClipTrack<'_>, shift: i64, is_right_clip: bool| -> bool {
+        let Some(src_in) = tr.video_source_in_sec else {
+            return true;
         };
-        let Some(&(next_start, next_dur)) = clip_state.get(next.id.as_str()) else {
-            continue;
-        };
-        if prev_start >= next_start {
-            continue;
+        if is_right_clip && shift < 0 {
+            // フレーム数→秒の換算（通常動画長範囲内）
+            #[allow(clippy::cast_precision_loss)]
+            let back_sec = (shift.unsigned_abs() as f64 / fps_f) * tr.video_rate;
+            if src_in + 1e-6 < back_sec {
+                return false;
+            }
         }
-        let prev_end = prev_start.saturating_add(prev_dur);
-        let is_same_layer = prev_layer_id == next_layer_id;
-        let is_valid_cut = if is_same_layer {
-            prev_end == next_start
-        } else {
-            prev_end >= next_start && prev_end - next_start <= max_shift.saturating_mul(2)
-        };
-        if !is_valid_cut {
-            continue;
-        }
-        let cut_anchor = if is_same_layer { prev_end } else { next_start };
-        if let Some(ref allow_set) = filter
-            && (!allow_set.contains(prev.id.as_str()) || !allow_set.contains(next.id.as_str()))
+        if !is_right_clip
+            && shift > 0
+            && let Some(src_dur) = tr.video_source_dur_sec
         {
-            continue;
+            let new_dur = i64::try_from(tr.dur).unwrap_or(0) + shift;
+            // フレーム数→秒の換算（通常動画長範囲内）
+            #[allow(clippy::cast_precision_loss)]
+            let new_sec = new_dur.max(0) as f64 / fps_f;
+            if src_in + new_sec * tr.video_rate > src_dur + 1e-6 {
+                return false;
+            }
         }
-        if prev_locked
-            || next_locked
-            || protected.contains(prev.id.as_str())
-            || protected.contains(next.id.as_str())
-            || touches_fixed_range(prev, &fixed_ranges)
-            || touches_fixed_range(next, &fixed_ranges)
-        {
-            skipped_protected.push(format!("{}:{}", prev.id, next.id));
-            continue;
-        }
+        true
+    };
 
-        let Some(nearest_beat) = args
-            .beats
-            .iter()
-            .map(|b| b.frame_index)
-            .min_by_key(|&bf| bf.abs_diff(cut_anchor))
-        else {
-            continue;
+    let has_layer_collision = |tracks_map: &HashMap<&str, ClipTrack<'_>>,
+                               layer_id: &str,
+                               self_id: &str,
+                               cand_start: u64,
+                               cand_end: u64|
+     -> bool {
+        all_layer_clips.get(layer_id).is_some_and(|cids| {
+            cids.iter().any(|&cid| {
+                cid != self_id
+                    && tracks_map.get(cid).is_some_and(|other| {
+                        let oe = other.start.saturating_add(other.dur);
+                        cand_start < oe && other.start < cand_end
+                    })
+            })
+        })
+    };
+
+    let mut apply_pair = |tracks: &mut HashMap<&str, ClipTrack<'_>>,
+                          prev_id: &str,
+                          next_id: &str,
+                          cut_anchor: u64,
+                          nearest_beat: u64,
+                          is_cross_layer: bool,
+                          companion_pairs: &[(&str, &str)]|
+     -> Result<bool, String> {
+        let Some(p_tr) = tracks.get(prev_id) else {
+            return Ok(false);
         };
-        let abs_diff = nearest_beat.abs_diff(cut_anchor);
-        if abs_diff == 0 || abs_diff > max_shift {
-            continue;
+        let Some(n_tr) = tracks.get(next_id) else {
+            return Ok(false);
+        };
+        let prev_start = p_tr.start;
+        let prev_dur = p_tr.dur;
+        let prev_layer = p_tr.layer_id;
+        let next_start = n_tr.start;
+        let next_dur = n_tr.dur;
+        let next_layer = n_tr.layer_id;
+
+        if p_tr.layer_locked
+            || n_tr.layer_locked
+            || protected.contains(prev_id)
+            || protected.contains(next_id)
+            || touches_fixed_range(p_tr.clip, &fixed_ranges)
+            || touches_fixed_range(n_tr.clip, &fixed_ranges)
+        {
+            skipped_protected.push(format!("{prev_id}:{next_id}"));
+            return Ok(false);
         }
 
         let shift =
@@ -635,118 +715,273 @@ pub fn plan_cut_alignment_to_beats(
         let next_new_dur = i64::try_from(next_dur).unwrap_or(0) - shift;
         let min_i64 = i64::try_from(min_frames).unwrap_or(1);
         if prev_new_dur < min_i64 || next_new_dur < min_i64 {
-            continue;
+            return Ok(false);
+        }
+        if !check_video_bounds(p_tr, shift, false) || !check_video_bounds(n_tr, shift, true) {
+            skipped_protected.push(format!("{prev_id}:{next_id}"));
+            return Ok(false);
+        }
+        if is_cross_layer {
+            let new_prev_end = u64::try_from(
+                i64::try_from(prev_start.saturating_add(prev_dur)).unwrap_or(0) + shift,
+            )
+            .unwrap_or(prev_start.saturating_add(prev_dur));
+            let new_next_start =
+                u64::try_from(i64::try_from(next_start).unwrap_or(0) + shift).unwrap_or(next_start);
+            if (shift > 0
+                && has_layer_collision(tracks, prev_layer, prev_id, prev_start, new_prev_end))
+                || (shift < 0
+                    && has_layer_collision(
+                        tracks,
+                        next_layer,
+                        next_id,
+                        new_next_start,
+                        next_start.saturating_add(next_dur),
+                    ))
+            {
+                return Ok(false);
+            }
         }
 
-        // 交互レイヤー時の同一レイヤー内オーバーラップを事前防止
-        if !is_same_layer {
-            let new_prev_end =
-                u64::try_from(i64::try_from(prev_end).unwrap_or(0) + shift).unwrap_or(prev_end);
-            let new_next_start = nearest_beat;
-            let prev_collides = shift > 0
-                && visual_entries.iter().any(|(c, lid, _)| {
-                    *lid == prev_layer_id
-                        && c.id != prev.id
-                        && clip_state.get(c.id.as_str()).is_some_and(|&(cs, cd)| {
-                            prev_start < cs.saturating_add(cd) && cs < new_prev_end
-                        })
+        // 同時刻の随伴クリップ（Backdrop 等）も安全条件を満たす場合のみ同期トリム
+        let mut sync_targets = vec![(prev_id.to_owned(), next_id.to_owned())];
+        for &(cp, cn) in companion_pairs {
+            if let (Some(cp_tr), Some(cn_tr)) = (tracks.get(cp), tracks.get(cn))
+                && !cp_tr.layer_locked
+                && !cn_tr.layer_locked
+                && !protected.contains(cp)
+                && !protected.contains(cn)
+                && !touches_fixed_range(cp_tr.clip, &fixed_ranges)
+                && !touches_fixed_range(cn_tr.clip, &fixed_ranges)
+                && check_video_bounds(cp_tr, shift, false)
+                && check_video_bounds(cn_tr, shift, true)
+            {
+                let cp_end = u64::try_from(
+                    i64::try_from(cp_tr.start.saturating_add(cp_tr.dur)).unwrap_or(0) + shift,
+                )
+                .unwrap_or(cp_tr.start.saturating_add(cp_tr.dur));
+                let cn_start = u64::try_from(i64::try_from(cn_tr.start).unwrap_or(0) + shift)
+                    .unwrap_or(cn_tr.start);
+                let prev_ok = shift <= 0
+                    || !has_layer_collision(tracks, cp_tr.layer_id, cp, cp_tr.start, cp_end);
+                let next_ok = shift >= 0
+                    || !has_layer_collision(
+                        tracks,
+                        cn_tr.layer_id,
+                        cn,
+                        cn_start,
+                        cn_tr.start.saturating_add(cn_tr.dur),
+                    );
+                if prev_ok && next_ok {
+                    sync_targets.push((cp.to_owned(), cn.to_owned()));
+                }
+            }
+        }
+
+        for (pid, nid) in sync_targets {
+            let p_ref = ClipRef::Id(ClipId::new(pid.clone()).map_err(|e| e.to_string())?);
+            let n_ref = ClipRef::Id(ClipId::new(nid.clone()).map_err(|e| e.to_string())?);
+            if shift < 0 {
+                commands.push(EditCommand::TrimRight {
+                    clip_id: p_ref,
+                    delta_frames: -shift,
                 });
-            let next_collides = shift < 0
-                && visual_entries.iter().any(|(c, lid, _)| {
-                    *lid == next_layer_id
-                        && c.id != next.id
-                        && clip_state.get(c.id.as_str()).is_some_and(|&(cs, cd)| {
-                            new_next_start < cs.saturating_add(cd)
-                                && cs < next_start.saturating_add(next_dur)
-                        })
+                commands.push(EditCommand::TrimLeft {
+                    clip_id: n_ref,
+                    delta_frames: shift,
                 });
-            if prev_collides || next_collides {
-                continue;
+            } else {
+                commands.push(EditCommand::TrimLeft {
+                    clip_id: n_ref,
+                    delta_frames: shift,
+                });
+                commands.push(EditCommand::TrimRight {
+                    clip_id: p_ref,
+                    delta_frames: -shift,
+                });
             }
-        }
-
-        // Video の source_in アンダーフロー・元尺オーバーフローを事前防止
-        if shift < 0
-            && let ClipKind::Video {
-                source_in,
-                playback_rate,
-                ..
-            } = &next.kind
-        {
-            let fps_f = doc.fps.as_f64().max(1.0);
-            // フレーム数→秒の換算（通常動画長範囲内）
-            #[allow(clippy::cast_precision_loss)]
-            let back_sec = (shift.unsigned_abs() as f64 / fps_f) * playback_rate.as_f64();
-            if source_in.as_seconds_f64() + 1e-6 < back_sec {
-                skipped_protected.push(format!("{}:{}", prev.id, next.id));
-                continue;
+            if let Some(tr) = tracks.get_mut(pid.as_str())
+                && let Ok(d) = u64::try_from(i64::try_from(tr.dur).unwrap_or(0) + shift)
+            {
+                tr.dur = d;
             }
-        }
-        if shift > 0
-            && let ClipKind::Video {
-                asset_id: vid_asset_id,
-                source_in,
-                playback_rate,
-                ..
-            } = &prev.kind
-            && let Some(asset) = doc.assets.iter().find(|a| a.id == *vid_asset_id)
-            && let crate::timeline::document::AssetKind::Video {
-                source_duration, ..
-            } = asset.kind
-        {
-            let fps_f = doc.fps.as_f64().max(1.0);
-            // フレーム数→秒の換算（通常動画長範囲内）
-            #[allow(clippy::cast_precision_loss)]
-            let new_prev_sec = prev_new_dur as f64 / fps_f;
-            let needed_end = source_in.as_seconds_f64() + new_prev_sec * playback_rate.as_f64();
-            if needed_end > source_duration.as_seconds_f64() + 1e-6 {
-                skipped_protected.push(format!("{}:{}", prev.id, next.id));
-                continue;
+            if let Some(tr) = tracks.get_mut(nid.as_str())
+                && let Ok(d) = u64::try_from(i64::try_from(tr.dur).unwrap_or(0) - shift)
+                && let Ok(ns) = u64::try_from(i64::try_from(tr.start).unwrap_or(0) + shift)
+            {
+                tr.start = ns;
+                tr.dur = d;
+                if let Some(ref mut si) = tr.video_source_in_sec {
+                    // フレーム数→秒の換算（通常動画長範囲内）
+                    #[allow(clippy::cast_precision_loss)]
+                    let delta_sec = (shift as f64 / fps_f) * tr.video_rate;
+                    *si = (*si + delta_sec).max(0.0);
+                }
             }
-        }
-
-        let prev_ref =
-            ClipRef::Id(ClipId::new(prev.id.as_str().to_owned()).map_err(|e| e.to_string())?);
-        let next_ref =
-            ClipRef::Id(ClipId::new(next.id.as_str().to_owned()).map_err(|e| e.to_string())?);
-
-        if shift < 0 {
-            // 左シフト: 左クリップ末尾を先に縮めてから右クリップを左へ伸ばす
-            commands.push(EditCommand::TrimRight {
-                clip_id: prev_ref,
-                delta_frames: -shift,
-            });
-            commands.push(EditCommand::TrimLeft {
-                clip_id: next_ref,
-                delta_frames: shift,
-            });
-        } else {
-            // 右シフト: 右クリップ先頭を先に縮めてから左クリップを右へ伸ばす
-            commands.push(EditCommand::TrimLeft {
-                clip_id: next_ref,
-                delta_frames: shift,
-            });
-            commands.push(EditCommand::TrimRight {
-                clip_id: prev_ref,
-                delta_frames: -shift,
-            });
-        }
-
-        // 後続の連続境界判定のため、更新後 (start, dur) を追跡する
-        if let Ok(updated_prev_dur) = u64::try_from(prev_new_dur) {
-            clip_state.insert(prev.id.as_str(), (prev_start, updated_prev_dur));
-        }
-        if let Ok(updated_next_dur) = u64::try_from(next_new_dur) {
-            clip_state.insert(next.id.as_str(), (nearest_beat, updated_next_dur));
         }
 
         adjustments.push(CutAdjustment {
-            prev_clip_id: prev.id.as_str().to_owned(),
-            next_clip_id: next.id.as_str().to_owned(),
-            original_cut_frame: prev_end,
+            prev_clip_id: prev_id.to_owned(),
+            next_clip_id: next_id.to_owned(),
+            original_cut_frame: cut_anchor,
             aligned_cut_frame: nearest_beat,
             shift_frames: shift,
         });
+        Ok(true)
+    };
+
+    // Pass 1: 同一レイヤー単位の隣接カット検出（別レイヤーのオーバーレイで分断されない）
+    for &(_layer_id, ref layer_visual) in &unlocked_visual_by_layer {
+        for pair in layer_visual.windows(2) {
+            let prev_id = pair[0];
+            let next_id = pair[1];
+            let Some(p_tr) = tracks.get(prev_id) else {
+                continue;
+            };
+            let Some(n_tr) = tracks.get(next_id) else {
+                continue;
+            };
+            let prev_end = p_tr.start.saturating_add(p_tr.dur);
+            if prev_end != n_tr.start {
+                continue;
+            }
+            if let Some(ref allow_set) = filter
+                && (!allow_set.contains(prev_id) || !allow_set.contains(next_id))
+            {
+                continue;
+            }
+            let Some(nearest_beat) = args
+                .beats
+                .iter()
+                .map(|b| b.frame_index)
+                .min_by_key(|&bf| bf.abs_diff(prev_end))
+            else {
+                continue;
+            };
+            let abs_diff = nearest_beat.abs_diff(prev_end);
+            if abs_diff == 0 || abs_diff > max_shift {
+                continue;
+            }
+            if apply_pair(
+                &mut tracks,
+                prev_id,
+                next_id,
+                prev_end,
+                nearest_beat,
+                false,
+                &[],
+            )? {
+                handled_pairs.insert((prev_id, next_id));
+            }
+        }
+    }
+
+    // Pass 2: 明示的な交互 A/B レイヤーのクロスフェード境界（既定 0.8s 重なり対応・随伴 Backdrop 同期）
+    let max_crossfade_frames = seconds_to_frames_rational(2.0, fps_num, fps_den).unwrap_or(60);
+    let known_ab_pairs: &[(&str, &str)] =
+        &[("l_sp_main_a", "l_sp_main_b"), ("l_photo_a", "l_photo_b")];
+    let mut ab_layer_pairs: Vec<(&str, &str)> = Vec::new();
+    for &(la, lb) in known_ab_pairs {
+        if unlocked_visual_by_layer.iter().any(|(id, _)| *id == la)
+            && unlocked_visual_by_layer.iter().any(|(id, _)| *id == lb)
+        {
+            ab_layer_pairs.push((la, lb));
+        }
+    }
+    for (la, lb) in ab_layer_pairs {
+        let mut seq: Vec<&str> = unlocked_visual_by_layer
+            .iter()
+            .filter(|(id, _)| *id == la || *id == lb)
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        seq.sort_by_key(|cid| tracks.get(cid).map_or(0, |t| t.start));
+        for pair in seq.windows(2) {
+            let prev_id = pair[0];
+            let next_id = pair[1];
+            if handled_pairs.contains(&(prev_id, next_id)) {
+                continue;
+            }
+            let (Some(p_tr), Some(n_tr)) = (tracks.get(prev_id), tracks.get(next_id)) else {
+                continue;
+            };
+            if p_tr.layer_id == n_tr.layer_id || p_tr.start >= n_tr.start {
+                continue;
+            }
+            let prev_end = p_tr.start.saturating_add(p_tr.dur);
+            if prev_end < n_tr.start {
+                continue;
+            }
+            let overlap = prev_end - n_tr.start;
+            let max_overlap = max_crossfade_frames.min(p_tr.dur.min(n_tr.dur) / 2);
+            if overlap > max_overlap {
+                continue;
+            }
+            let cut_anchor = n_tr.start;
+            if let Some(ref allow_set) = filter
+                && (!allow_set.contains(prev_id) || !allow_set.contains(next_id))
+            {
+                continue;
+            }
+            let Some(nearest_beat) = args
+                .beats
+                .iter()
+                .map(|b| b.frame_index)
+                .min_by_key(|&bf| bf.abs_diff(cut_anchor))
+            else {
+                continue;
+            };
+            let abs_diff = nearest_beat.abs_diff(cut_anchor);
+            if abs_diff == 0 || abs_diff > max_shift {
+                continue;
+            }
+            // 同時刻の随伴クリップ（同一レイヤーおよび l_bg_a/b・l_sp_extra_k_a/b 等の交互ペア）を同期移動対象として検出
+            let ps = p_tr.start;
+            let pd = p_tr.dur;
+            let ns = n_tr.start;
+            let nd = n_tr.dur;
+            let mut companion_prev: HashMap<&str, &str> = HashMap::new();
+            let mut companion_next: HashMap<&str, &str> = HashMap::new();
+            for &(other_lid, ref other_ids) in &unlocked_visual_by_layer {
+                if other_lid == la || other_lid == lb {
+                    continue;
+                }
+                let base_key = other_lid
+                    .strip_suffix("_a")
+                    .or_else(|| other_lid.strip_suffix("_b"))
+                    .unwrap_or(other_lid);
+                if let Some(cp_id) = other_ids.iter().copied().find(|cid| {
+                    tracks
+                        .get(cid)
+                        .is_some_and(|t| t.start == ps && t.dur == pd)
+                }) {
+                    companion_prev.entry(base_key).or_insert(cp_id);
+                }
+                if let Some(cn_id) = other_ids.iter().copied().find(|cid| {
+                    tracks
+                        .get(cid)
+                        .is_some_and(|t| t.start == ns && t.dur == nd)
+                }) {
+                    companion_next.entry(base_key).or_insert(cn_id);
+                }
+            }
+            let mut companions = Vec::new();
+            for (base_key, cp_id) in companion_prev {
+                if let Some(&cn_id) = companion_next.get(base_key) {
+                    companions.push((cp_id, cn_id));
+                }
+            }
+            if apply_pair(
+                &mut tracks,
+                prev_id,
+                next_id,
+                cut_anchor,
+                nearest_beat,
+                true,
+                &companions,
+            )? {
+                handled_pairs.insert((prev_id, next_id));
+            }
+        }
     }
 
     Ok(CutAlignmentResult {
@@ -797,10 +1032,10 @@ pub fn build_audio_ducking_command(
     if !base_gain.is_finite() {
         return Err("base_gain_db must be finite".to_owned());
     }
-    // 低音量 BGM（例: -70dB）で減衰後に逆ブーストしないよう base_gain を上限にクランプ
+    // 低音量 BGM（例: -70dB / -100dB）で減衰後に逆ブーストしないよう先に下限クランプしてから base_gain 上限を保証
     let ducked_gain = (base_gain - args.duck_attenuation_db)
-        .min(base_gain)
-        .max(-96.0);
+        .max(-96.0)
+        .min(base_gain);
     let clip_start = clip.timeline_start.get();
     let clip_end = clip_start.saturating_add(clip.duration.get());
     let clip_last_local = clip.duration.get().saturating_sub(1);
@@ -965,7 +1200,7 @@ pub fn execute_align_cuts_to_beats(
 ) -> Result<Value, String> {
     let parsed: AlignCutsToBeatsArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid align_cuts_to_beats arguments: {e}"))?;
-    let fp = serde_json::to_string(args).map_err(|e| e.to_string())?;
+    let fp = crate::ai::toolbox::DraftSandbox::operation_fingerprint("align_cuts_to_beats", args)?;
     if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
         "align_cuts_to_beats",
         parsed.operation_id.as_deref(),
@@ -1010,7 +1245,7 @@ pub fn execute_apply_audio_ducking(
 ) -> Result<Value, String> {
     let parsed: ApplyAudioDuckingArgs = serde_json::from_value(args.clone())
         .map_err(|e| format!("invalid apply_audio_ducking arguments: {e}"))?;
-    let fp = serde_json::to_string(args).map_err(|e| e.to_string())?;
+    let fp = crate::ai::toolbox::DraftSandbox::operation_fingerprint("apply_audio_ducking", args)?;
     if let Some(replayed) = ctx.sandbox.check_or_replay_operation(
         "apply_audio_ducking",
         parsed.operation_id.as_deref(),
@@ -1204,6 +1439,25 @@ mod tests {
         assert!((eval_at(100)? - (-78.0)).abs() < 1e-6);
         assert!((eval_at(125)? - (-78.0)).abs() < 1e-6);
         assert!((eval_at(150)? - (-70.0)).abs() < 1e-6);
+
+        // -100 dB でも .max(-96.0).min(base_gain) の順序により逆ブーストしない
+        let very_low = build_audio_ducking_command(
+            &doc,
+            &ApplyAudioDuckingArgs {
+                bgm_clip_id: "c_bgm".to_owned(),
+                speech_intervals: vec![SpeechInterval {
+                    start_frame: 100,
+                    end_frame: 150,
+                }],
+                base_gain_db: Some(-100.0),
+                duck_attenuation_db: 8.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                expected_draft_revision: None,
+                operation_id: None,
+            },
+        )?;
+        assert!(very_low.ducked_gain_db <= -100.0);
         Ok(())
     }
 }
