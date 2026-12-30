@@ -40,6 +40,7 @@ description: "sea-movie-creator における設計書(dev-doc)・人間向けド
 - 対象の `dev-doc/` 設計書の実装が完了した場合、ステータスを `Implemented` に更新して `dev-doc/completed/` へ移動し、`dev-doc/README.md` と相対リンクを更新したか
 - リリース・配布パッケージ生成を伴うタスクでは、`scripts/package-release.bat` 等で最新ビルドから `dist/` をクリーン再生成し、古い成果物や `settings/`（API キー等）・テスト専用バイナリが混入していないか確認したか
 - 完了時に勝手な `main` マージや worktree 削除をせず、ブランチ名・worktree パス・コミット概要・検証結果を報告したか
+- GitHub PR のレビューを依頼された場合、チャット報告に加えて対象 PR にもレビューコメント（変更理由・トレードオフ・影響範囲・検証方法を明示）を直接投稿したか
 
 # 並行作業とテストの運用ルール
 
