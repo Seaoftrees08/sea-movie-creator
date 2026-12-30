@@ -668,8 +668,7 @@ fn resolve_or_import_image_asset(
         .map_err(|e| StoryPlanError::CompileFailed(e.to_string()))?;
     let name = resolved_path
         .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| raw_key.to_owned());
+        .map_or_else(|| raw_key.to_owned(), |s| s.to_string_lossy().into_owned());
 
     commands.push(EditCommand::AddAsset {
         temp_id: None,
@@ -687,6 +686,8 @@ fn resolve_or_import_image_asset(
     Ok(entry)
 }
 
+// 視覚変換・Ken Burns モーション・フェードイン/アウトのパラメータを一括で組み立てるため許容
+#[allow(clippy::too_many_arguments)]
 fn build_scene_visual(
     motion: KenBurnsMotion,
     img_w: u32,
@@ -772,7 +773,7 @@ fn build_scene_visual(
 
 fn build_subtitle_props(text: &str, font_family: &str, canvas_h: f64) -> SubtitleProperties {
     let mut sub = SubtitleProperties::new(text.to_owned());
-    sub.font_family = font_family.to_owned();
+    font_family.clone_into(&mut sub.font_family);
     sub.alignment = TextAlignment::Center;
     sub.font_size = AnimatedParameter::constant((canvas_h * 0.046).clamp(28.0, 72.0));
     sub.text_color = RgbaColor::WHITE;
@@ -825,7 +826,7 @@ fn find_clip_by_id<'a>(
 ///
 /// 尺不足・過剰、重複 ID、ロック違反、禁止素材参照、許可外パス時に [`StoryPlanError`] を返す。
 // 全体コンパイル・部分再生成・アセット検証・ロック保護・決定論クリップ ID 付与を一貫実行するため許容
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::implicit_hasher)]
 pub fn compile_story_plan_to_edit_command(
     doc: &ProjectDocument,
     plan: &StoryPlan,

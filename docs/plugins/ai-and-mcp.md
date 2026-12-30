@@ -187,6 +187,9 @@ sea-movie-creator mcp --project path/to/project.smc.json
   - `audit_timeline_slides`（`ReadOnly`）: 既存引数に加え `clip_ids`, `time_range_frames`, `subtitle_query`（AND 結合）およびセッション内キャッシュ制御（`use_cache`, `only_changed`, `force_refresh`）に対応。
   - `validate_creative_brief` / `verify_user_requirements`（`ReadOnly`）: 制作要件 (`CreativeBrief`) の矛盾・尺不足検証と、確定条件（総尺・固定区間静止・無音・禁止/必須素材・手動編集保護）との全件照合。ホスト側に確定要件がある場合、AI が検証ツールを呼び忘れても `Proposal` 適用直前に必ず検証され、違反時は `user_requirements_violated` で保留されます。
   - `search_editing_knowledge`（`ReadOnly`）: オフライン同梱の制作知識カタログ（式場・縦型広告・YouTube・日本語字幕）を用途・媒体・タグで検索し、出典・例外・版付きで返却（確定要件と競合する候補は自動除外）。
+  - `compile_story_plan`（`DraftMutation`）: 絵コンテ (`StoryPlan`) を有理数 FPS で決定論尺配分し、全体または指定シーン (`target_scene_ids`) のみを `DraftSandbox` へコンパイル（`expected_draft_revision`・`operation_id` 冪等制御・ロック保護対応）。
+  - `get_style_preset`（`ReadOnly`） / `apply_scene_layout`（`DraftMutation`）: 同梱 6 スタイルパック（012 互換 3 種＋Q4 追加 3 種）の照会と、全画面／左右分割／余白額縁／複数写真グリッド＋実フォント計測字幕フィット配置。
+  - `check_draft_quality`（`ReadOnly`） / `render_draft_contact_sheet`（`ReadOnly`）: 字幕重なり・安全領域はみ出し・フォント・読み速度・仮字幕・短尺・空白・音割れリスク・確定要件違反の定量検査、および CPU ソフトウェア合成フォールバックを用いた代表フレームのコンタクトシート PNG 生成。
 
 ### 2.5 テスト用フィクスチャ
 

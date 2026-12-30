@@ -1,6 +1,6 @@
 # [019] AI 動画制作の品質改善と Rust 編集ツール
 
-- **ステータス**: Draft
+- **ステータス**: Draft（Q0〜Q5 実装済み・Q6〜Q9 未着手）
 - **作成日**: 2026-12-30
 - **更新日**: 2026-12-30
 - **関連ドキュメント**: [開発順と進捗](loadmap/Agent-Future-Features.md)・[実況制作との接続](loadmap/Plugin%20Loadmap.md)・[012](completed/012-agentic-plugin-architecture.md)・[016](completed/016-ai-vision-audit-exif-and-token-compression.md)・[018](completed/018-agent-harness-bulk-edit-and-selective-audit.md)・[利用ガイド](../docs/ai-and-plugins.md)・[連携仕様](../docs/plugins/ai-and-mcp.md)

@@ -30,6 +30,8 @@ use serde_json::json;
 use super::{TempDirGuard, write_test_png};
 
 #[test]
+// Q5 ツールスキーマ・仮字幕検出・CPU コンタクトシート＆キャッシュ・自己修正ガード・単一 Undo を一連で検証するため許容
+#[allow(clippy::too_many_lines)]
 fn q5_tools_render_contact_sheet_with_cache_and_expose_schemas()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDirGuard::new("q5_review")?;

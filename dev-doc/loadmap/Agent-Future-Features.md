@@ -30,9 +30,9 @@ AI は意図の解釈、物語、文案、演出の選択と批評を担う。Ru
 | Q0 | **Done** | 既存結果の記録、指示逸脱と仮字幕の回帰ケース | [基準測定](../../src/ai/quality_baseline.rs)・[テスト](../../tests/phase_agent_director/q0_baseline.rs) |
 | Q1 | **Done** | 制作要件の確定、固定尺・禁止素材・無音・手動編集の保護・ホスト強制ゲート・セッション永続化（入力専用 UI カード編集は Q3 絵コンテ UI と合わせて拡張） | [制作要件](../../src/ai/creative_brief.rs)・[テスト](../../tests/phase_agent_director/q1_requirements.rs) |
 | Q2 | **Done** | 出典・例外付き制作知識、用途別のオフライン検索・競合除外 | [制作知識](../../src/ai/editing_knowledge.rs)・[テスト](../../tests/phase_agent_director/q2_knowledge.rs) |
-| Q3 | Planned | 章構成、絵コンテ、シーン単位の再生成 | Q1・Q2 |
-| Q4 | Planned | スタイルパック、複数写真、字幕の実測配置 | Q3 |
-| Q5 | Planned | 合成後の検査・批評・部分修正と再検査 | Q4・018 |
+| Q3 | **Done** | 章構成、絵コンテ、シーン単位の再生成（対話型絵コンテ UI カード編集は後続拡張） | [絵コンテ](../../src/ai/story_plan.rs)・[テスト](../../tests/phase_agent_director/q3_storyboard.rs) |
+| Q4 | **Done** | スタイルパック（既存 3＋新規 3）、複数写真レイアウト、字幕の実フォント計測フィット配置 | [スタイルパック](../../src/ai/style_pack.rs)・[テスト](../../tests/phase_agent_director/q4_design.rs) |
+| Q5 | **Done** | CPU 合成フォールバック、合成後定量検査、コンタクトシート描画、最大 2 周限定範囲自己修正ループ | [品質レビュー](../../src/ai/quality_review.rs)・[テスト](../../tests/phase_agent_director/q5_review.rs) |
 | Q6 | Planned | 重複候補、主被写体・余白・画質に基づく構図調整 | Q4・Q5 |
 | Q7 | Planned | ビート同期、音量調整、会話時のダッキング | Q3・Q5。合成音声との接続のみ P1 依存 |
 | Q8 | Planned | 参考動画の特徴抽出、好みの保存と取り消し | Q2・Q4・Q5 |

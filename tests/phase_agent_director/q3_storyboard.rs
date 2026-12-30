@@ -17,6 +17,8 @@ use serde_json::json;
 use super::{TempDirGuard, write_test_png};
 
 #[test]
+// Q3 絵コンテの全体コンパイル・冪等リプレイ・リビジョン検査・部分再生成・禁止素材拒否を1シナリオで通して検証するため許容
+#[allow(clippy::too_many_lines)]
 fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDirGuard::new("q3_storyboard")?;

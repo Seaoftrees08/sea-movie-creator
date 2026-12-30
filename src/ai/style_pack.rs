@@ -97,6 +97,8 @@ pub struct SafeBoxPx {
 }
 
 /// 実フォント計測による字幕フィット結果。
+// API 境界の独立状態フラグ（収容可否・代替書体・AI短縮要否・固定文はみ出し）をそのまま表現するため許容
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleFitResult {
     /// 安全領域内に収まったか。
@@ -195,6 +197,8 @@ fn all_supported_layouts() -> Vec<SceneLayoutKind> {
 
 /// 本体同梱の全スタイルパック（012 互換 3 種＋Q4 追加 3 種）を返す。
 #[must_use]
+// 6 つの組み込みスタイルパック定義を一覧で見渡せる定数カタログとして保持するため許容
+#[allow(clippy::too_many_lines)]
 pub fn builtin_style_packs() -> Vec<StylePack> {
     vec![
         StylePack {
@@ -513,9 +517,8 @@ fn find_clip<'a>(doc: &'a ProjectDocument, clip_id: &str) -> Option<&'a Clip> {
 }
 
 fn image_dimensions(doc: &ProjectDocument, clip: &Clip) -> (f64, f64) {
-    let asset_id = match &clip.kind {
-        ClipKind::Image { asset_id, .. } | ClipKind::Video { asset_id, .. } => asset_id,
-        _ => return (1920.0, 1080.0),
+    let (ClipKind::Image { asset_id, .. } | ClipKind::Video { asset_id, .. }) = &clip.kind else {
+        return (1920.0, 1080.0);
     };
     doc.assets
         .iter()
@@ -547,6 +550,8 @@ fn set_clip_param(clip_id: &ClipId, path: ParameterPath, value: ParameterValue) 
 /// # Errors
 ///
 /// 対象クリップ未存在・未対応レイアウト時にエラーを返す。
+// 4 レイアウト配置計算と実フォント字幕フィット結果の SetParameter 展開を一括で生成するため許容
+#[allow(clippy::too_many_lines)]
 pub fn build_scene_layout_commands(
     doc: &ProjectDocument,
     clip_ids: &[String],
@@ -586,36 +591,41 @@ pub fn build_scene_layout_commands(
             .max(if is_vertical { 0.22 } else { 0.06 })
             .clamp(0.04, 0.35);
 
-        let (box_cx, box_cy, box_w, box_h) = match layout {
+        let (center_x, center_y, box_w, box_h) = match layout {
             SceneLayoutKind::FullBleed => (0.0, 0.0, cw, ch),
             SceneLayoutKind::FramedMargin => {
-                let bw = cw * (1.0 - margin_x * 2.0);
-                let bh = ch * (1.0 - margin_top - margin_bottom - 0.18).max(0.35);
+                let framed_w = cw * (1.0 - margin_x * 2.0);
+                let framed_h = ch * (1.0 - margin_top - margin_bottom - 0.18).max(0.35);
                 let cy = (margin_top - margin_bottom) * ch * 0.5 - ch * 0.06;
-                (0.0, cy, bw, bh)
+                (0.0, cy, framed_w, framed_h)
             }
             SceneLayoutKind::SplitHorizontal => {
-                let bw = cw * 0.50;
-                let bh = ch * (1.0 - margin_top - margin_bottom);
-                (-cw * 0.22, (margin_top - margin_bottom) * ch * 0.25, bw, bh)
+                let split_w = cw * 0.50;
+                let split_h = ch * (1.0 - margin_top - margin_bottom);
+                (
+                    -cw * 0.22,
+                    (margin_top - margin_bottom) * ch * 0.25,
+                    split_w,
+                    split_h,
+                )
             }
             SceneLayoutKind::MultiGrid => {
-                let cols = if count <= 2 { count } else { 2 };
-                let rows = count.div_ceil(cols);
+                let col_count = if count <= 2 { count } else { 2 };
+                let row_count = count.div_ceil(col_count);
                 let gap = cw.min(ch) * 0.02;
                 let avail_w = cw * (1.0 - margin_x * 2.0);
                 let avail_h = ch * (1.0 - margin_top - margin_bottom - 0.12).max(0.35);
-                let cols_f = f64::from(u32::try_from(cols).unwrap_or(2));
-                let rows_f = f64::from(u32::try_from(rows).unwrap_or(2));
+                let cols_f = f64::from(u32::try_from(col_count).unwrap_or(2));
+                let rows_f = f64::from(u32::try_from(row_count).unwrap_or(2));
                 let cell_w = (avail_w - gap * (cols_f - 1.0)) / cols_f;
                 let cell_h = (avail_h - gap * (rows_f - 1.0)) / rows_f;
-                let col_f = f64::from(u32::try_from(idx % cols).unwrap_or(0));
-                let row_f = f64::from(u32::try_from(idx / cols).unwrap_or(0));
+                let col_idx = f64::from(u32::try_from(idx % col_count).unwrap_or(0));
+                let row_idx = f64::from(u32::try_from(idx / col_count).unwrap_or(0));
                 let start_x = -avail_w * 0.5 + cell_w * 0.5;
                 let start_y = -ch * 0.5 + ch * margin_top + cell_h * 0.5;
                 (
-                    start_x + col_f * (cell_w + gap),
-                    start_y + row_f * (cell_h + gap),
+                    start_x + col_idx * (cell_w + gap),
+                    start_y + row_idx * (cell_h + gap),
                     cell_w.max(32.0),
                     cell_h.max(32.0),
                 )
@@ -627,14 +637,14 @@ pub fn build_scene_layout_commands(
             &clip.id,
             ParameterPath::X,
             ParameterValue::Animated {
-                param: AnimatedParameter::constant(box_cx),
+                param: AnimatedParameter::constant(center_x),
             },
         ));
         commands.push(set_clip_param(
             &clip.id,
             ParameterPath::Y,
             ParameterValue::Animated {
-                param: AnimatedParameter::constant(box_cy),
+                param: AnimatedParameter::constant(center_y),
             },
         ));
         commands.push(set_clip_param(

@@ -182,11 +182,13 @@ pub fn build_render_scene(
 ///
 /// ヘッドレス環境や Q5 の `render_draft_contact_sheet` のフォールバック合成に使用します。
 #[must_use]
-// 出力座標とソース UV のアフィン逆写像で f32/f64/u32/usize を扱うため許容
+// 出力座標とソース UV のアフィン逆写像および BGRA αブレンドを1関数で完結させるため許容
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::similar_names
 )]
 pub fn composite_render_scene_cpu(
     scene: &RenderScene,

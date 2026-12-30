@@ -348,6 +348,8 @@ impl RepairLoopController {
     }
 
     /// 修正候補パッチを対象範囲・版・必須違反非増加・改善有無で検証し、合格時のみ適用する。
+    // キャンセル/予算/版/範囲/必須違反後退/再発/改善有無の全停止ガードを1関数で直列評価するため許容
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn try_apply_round(
         &mut self,
         sandbox: &mut DraftSandbox,
@@ -1016,17 +1018,16 @@ fn compute_frame_fingerprint(doc: &ProjectDocument, frame: u64, tile_w: u32, til
                 };
                 if let Some(aid) = asset_id
                     && let Some(asset) = doc.assets.iter().find(|a| a.id == *aid)
+                    && let Some(ref abs) = asset.path.absolute
                 {
-                    if let Some(ref abs) = asset.path.absolute {
-                        abs.hash(&mut hasher);
-                        if let Ok(meta) = fs::metadata(abs) {
-                            meta.len().hash(&mut hasher);
-                            if let Ok(modified) = meta.modified()
-                                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-                            {
-                                dur.as_secs().hash(&mut hasher);
-                                dur.subsec_nanos().hash(&mut hasher);
-                            }
+                    abs.hash(&mut hasher);
+                    if let Ok(meta) = fs::metadata(abs) {
+                        meta.len().hash(&mut hasher);
+                        if let Ok(modified) = meta.modified()
+                            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                        {
+                            dur.as_secs().hash(&mut hasher);
+                            dur.subsec_nanos().hash(&mut hasher);
                         }
                     }
                 }
@@ -1093,6 +1094,8 @@ fn load_asset_image_cached(
 /// # Errors
 ///
 /// PNG エンコード失敗または許可外 `output_path` 指定時にエラーを返す。
+// 代表フレーム抽出・キャッシュ参照・CPU 合成・タイル配置・PNG 出力を一貫処理するため許容
+#[allow(clippy::too_many_lines, clippy::implicit_hasher)]
 pub fn render_draft_contact_sheet(
     doc: &ProjectDocument,
     scene_clip_map: &HashMap<String, Vec<String>>,
@@ -1272,8 +1275,7 @@ pub fn execute_render_draft_contact_sheet(
 fn encode_base64_standard(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let chunks = input.chunks_exact(3);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = input.as_chunks::<3>();
     for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);

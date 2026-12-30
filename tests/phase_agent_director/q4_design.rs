@@ -14,6 +14,8 @@ use sea_movie_creator::timeline::document::{
 use serde_json::json;
 
 #[test]
+// Q4 スタイル照会・複数写真グリッド配置・実フォント字幕フィット・固定文非切断を一連で検証するため許容
+#[allow(clippy::too_many_lines)]
 fn q4_style_preset_and_multi_grid_layout_preserve_locked_subtitle_text()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut doc = ProjectDocument::new("q4_doc");
