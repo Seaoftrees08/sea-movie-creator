@@ -2,6 +2,7 @@
 
 pub mod agent_host;
 pub mod asset_analysis;
+pub mod audio_sync;
 pub mod blueprint;
 pub mod bulk_edit;
 pub mod capabilities;

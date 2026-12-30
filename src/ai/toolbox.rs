@@ -14,6 +14,10 @@ use crate::ai::asset_analysis::{
     AnalyzeImageCompositionArgs, FindSimilarAssetsArgs, execute_analyze_image_composition,
     execute_find_similar_assets,
 };
+use crate::ai::audio_sync::{
+    AlignCutsToBeatsArgs, AnalyzeAudioBeatsArgs, ApplyAudioDuckingArgs,
+    execute_align_cuts_to_beats, execute_analyze_audio_beats, execute_apply_audio_ducking,
+};
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
 use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
@@ -409,6 +413,9 @@ impl HostToolRegistry {
         reg.register(Box::new(RenderDraftContactSheetTool));
         reg.register(Box::new(AnalyzeImageCompositionTool));
         reg.register(Box::new(FindSimilarAssetsTool));
+        reg.register(Box::new(AnalyzeAudioBeatsTool));
+        reg.register(Box::new(AlignCutsToBeatsTool));
+        reg.register(Box::new(ApplyAudioDuckingTool));
         reg
     }
 
@@ -1807,6 +1814,86 @@ impl AgentTool for FindSimilarAssetsTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_find_similar_assets(args, ctx)
+    }
+}
+
+struct AnalyzeAudioBeatsTool;
+
+impl AgentTool for AnalyzeAudioBeatsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AnalyzeAudioBeatsArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "analyze_audio_beats".to_owned(),
+            category: "audio".to_owned(),
+            description:
+                "音声アセットから拍候補・BPM・音量（ピーク/RMS）・信頼度をローカル解析します。"
+                    .to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_analyze_audio_beats(args, ctx)
+    }
+}
+
+struct AlignCutsToBeatsTool;
+
+impl AgentTool for AlignCutsToBeatsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AlignCutsToBeatsArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "align_cuts_to_beats".to_owned(),
+            category: "audio".to_owned(),
+            description: "保護クリップと固定区間を維持したまま、許容ずれ幅内で隣接カット境界を拍候補へ吸着させます。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_align_cuts_to_beats(args, ctx)
+    }
+}
+
+struct ApplyAudioDuckingTool;
+
+impl AgentTool for ApplyAudioDuckingTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(ApplyAudioDuckingArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "apply_audio_ducking".to_owned(),
+            category: "audio".to_owned(),
+            description: "発話区間のみ滑らかなフェードを伴って BGM 音量ゲインを減衰させるキーフレームを適用します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_apply_audio_ducking(args, ctx)
     }
 }
 

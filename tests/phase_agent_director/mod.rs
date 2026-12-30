@@ -8,6 +8,7 @@ mod q3_storyboard;
 mod q4_design;
 mod q5_review;
 mod q6_assets;
+mod q7_audio_sync;
 
 use std::collections::BTreeMap;
 use std::fs;
