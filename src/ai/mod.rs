@@ -1,6 +1,7 @@
 //! AI チャット・`schemars` 駆動コンテキスト・組み込みプロバイダ・プラグイン・MCP サーバー統合モジュール。
 
 pub mod agent_host;
+pub mod asset_analysis;
 pub mod blueprint;
 pub mod bulk_edit;
 pub mod capabilities;

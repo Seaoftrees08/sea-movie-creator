@@ -10,6 +10,10 @@ use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::ai::asset_analysis::{
+    AnalyzeImageCompositionArgs, FindSimilarAssetsArgs, execute_analyze_image_composition,
+    execute_find_similar_assets,
+};
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
 use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
@@ -403,6 +407,8 @@ impl HostToolRegistry {
         reg.register(Box::new(ApplySceneLayoutTool));
         reg.register(Box::new(CheckDraftQualityTool));
         reg.register(Box::new(RenderDraftContactSheetTool));
+        reg.register(Box::new(AnalyzeImageCompositionTool));
+        reg.register(Box::new(FindSimilarAssetsTool));
         reg
     }
 
@@ -1749,6 +1755,58 @@ impl AgentTool for RenderDraftContactSheetTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_render_draft_contact_sheet(args, ctx)
+    }
+}
+
+struct AnalyzeImageCompositionTool;
+
+impl AgentTool for AnalyzeImageCompositionTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AnalyzeImageCompositionArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "analyze_image_composition".to_owned(),
+            category: "analysis".to_owned(),
+            description: "画像アセットをローカル解析し、被写体保護領域候補・余白静けさスコア・推奨ズーム中心・信頼度を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_analyze_image_composition(args, ctx)
+    }
+}
+
+struct FindSimilarAssetsTool;
+
+impl AgentTool for FindSimilarAssetsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(FindSimilarAssetsArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "find_similar_assets".to_owned(),
+            category: "analysis".to_owned(),
+            description: "64bit dHash で類似画像グループを検出し、確定要件の必須素材を保護しつつ削除候補と未解析画像を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_find_similar_assets(args, ctx)
     }
 }
 
