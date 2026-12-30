@@ -6,6 +6,7 @@ pub mod bulk_edit;
 pub mod capabilities;
 pub mod context_builder;
 pub mod creative_brief;
+pub mod editing_knowledge;
 pub mod mcp_server;
 pub mod media_inspector;
 pub mod planner;

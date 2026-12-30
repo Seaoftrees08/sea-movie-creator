@@ -16,6 +16,7 @@ use crate::ai::context_builder::build_timeline_context;
 use crate::ai::creative_brief::{
     CreativeBrief, execute_validate_creative_brief, execute_verify_user_requirements,
 };
+use crate::ai::editing_knowledge::execute_search_editing_knowledge;
 use crate::ai::media_inspector::{
     AllowedFolderScope, ContactSheetInput, ContactSheetOptions, ThumbnailEncodeOptions,
     build_contact_sheet_jpeg_base64_skipping_errors, encode_thumbnail_jpeg_base64_with_options,
@@ -281,6 +282,7 @@ impl HostToolRegistry {
         reg.register(Box::new(ValidateDraftPlanTool));
         reg.register(Box::new(ValidateCreativeBriefTool));
         reg.register(Box::new(VerifyUserRequirementsTool));
+        reg.register(Box::new(SearchEditingKnowledgeTool));
         reg
     }
 
@@ -1374,6 +1376,33 @@ impl AgentTool for VerifyUserRequirementsTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_verify_user_requirements(args, ctx)
+    }
+}
+
+struct SearchEditingKnowledgeTool;
+
+impl AgentTool for SearchEditingKnowledgeTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "search_editing_knowledge".to_owned(),
+            category: "knowledge".to_owned(),
+            description: "オフライン同梱の制作知識カタログを用途・媒体・タグで検索し、出典 URL・例外・版付きで推奨事項を返します（ホスト確定要件と競合する候補は自動除外）。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "genre": { "type": "string" },
+                    "platform": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_search_editing_knowledge(args, ctx)
     }
 }
 
