@@ -323,5 +323,31 @@ fn q3_compile_story_plan_supports_idempotency_revision_guard_and_partial_regen()
     sandbox.rebase_to_live_preserving_locks(live_doc);
     assert!(sandbox.locked_scene_subtitles().contains_key("sc_1"));
     assert!(sandbox.scene_clip_map().contains_key("sc_1"));
+
+    // ホスト側でロック済み章（ch_1）を省いた全体再コンパイルは LockedSceneViolation で拒否されること
+    sandbox.lock_chapter("ch_1");
+    let mut omitted_chapter_plan = sc1_regen_plan;
+    omitted_chapter_plan.chapters[0].chapter_id = "ch_renamed".to_owned();
+    let mut ctx_ch = ToolExecutionContext {
+        folder_scope: &scope,
+        sandbox: &mut sandbox,
+        llm_provider: None,
+        llm_model_name: None,
+        vision_audit_cache: None,
+        confirmed_brief: None,
+        runtime_settings: &settings,
+        last_llm_call_at: &mut last_llm,
+        cancelled: None,
+        on_progress: &mut on_progress,
+        on_usage: None,
+        extra_extensions: Vec::new(),
+        project_dir: None,
+    };
+    let omitted_res = registry.execute(
+        "compile_story_plan",
+        &json!({ "plan": omitted_chapter_plan }),
+        &mut ctx_ch,
+    );
+    assert!(omitted_res.is_err());
     Ok(())
 }

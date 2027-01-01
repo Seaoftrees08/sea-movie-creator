@@ -767,6 +767,9 @@ pub fn check_draft_quality(
                     }
                 }
                 ClipKind::Subtitle(sub) => {
+                    if !layer_visible {
+                        continue;
+                    }
                     if is_placeholder_subtitle(&sub.text) {
                         issues.push(QualityIssue {
                             check_id: format!("placeholder_subtitle:{}", clip.id),
@@ -835,7 +838,7 @@ pub fn check_draft_quality(
                         });
                     }
 
-                    if sub.text.trim().is_empty() || !layer_visible {
+                    if sub.text.trim().is_empty() {
                         continue;
                     }
 
@@ -1293,7 +1296,7 @@ pub fn write_contact_sheet_safe(
             target_path.display()
         ));
     }
-    if target_path.exists() {
+    if fs::symlink_metadata(target_path).is_ok() {
         return Err(format!(
             "refusing to overwrite existing file: {}",
             target_path.display()
@@ -1330,17 +1333,39 @@ pub fn write_contact_sheet_safe(
         return Err(format!("failed to write contact sheet PNG: {err}"));
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp_path, target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        if target_path
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-        {
-            return Ok(());
+    // hard_link で既存ファイルを絶対に上書きせず原子公開する（未対応環境のみ rename へフォールバック）
+    match fs::hard_link(&tmp_path, target_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(())
         }
-        return Err(format!("failed to finalize contact sheet PNG: {err}"));
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if let Err(ren_err) = fs::rename(&tmp_path, target_path) {
+                let _ = fs::remove_file(&tmp_path);
+                if fs::symlink_metadata(target_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+                {
+                    return Ok(());
+                }
+                return Err(format!("failed to finalize contact sheet PNG: {ren_err}"));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            if fs::symlink_metadata(target_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+            {
+                return Ok(());
+            }
+            Err(format!("failed to finalize contact sheet PNG: {err}"))
+        }
     }
-    Ok(())
 }
 
 /// CPU ソフトウェア合成を用いて下書き代表フレームのコンタクトシート PNG を生成する。
@@ -1498,11 +1523,22 @@ pub fn render_draft_contact_sheet_in_project(
             .map_err(|e| format!("failed to create contact sheet temp dir: {e}"))?;
         let filename = format!("sheet_r{draft_revision}_{:016x}.png", sheet_hasher.finish());
         let out_path = managed_dir.join(filename);
-        let already_valid = out_path
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0);
-        if !already_valid {
-            write_contact_sheet_safe(&out_path, &png_bytes, &managed_dir)?;
+        let is_valid_png_file = |p: &Path| {
+            fs::symlink_metadata(p)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+        };
+        if !is_valid_png_file(&out_path) {
+            // クラッシュ等による 0 バイト残留ファイル（非シンボリックリンク）を掃除してから原子作成
+            if fs::symlink_metadata(&out_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == 0)
+            {
+                let _ = fs::remove_file(&out_path);
+            }
+            if let Err(err) = write_contact_sheet_safe(&out_path, &png_bytes, &managed_dir)
+                && !is_valid_png_file(&out_path)
+            {
+                return Err(err);
+            }
         }
         Some(out_path.display().to_string())
     } else {
@@ -1894,6 +1930,68 @@ mod tests {
                 .iter()
                 .any(|i| i.category == QualityIssueCategory::PlaceholderSubtitle)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_subtitle_layer_is_excluded_until_shown_and_zero_byte_sheet_recovers()
+    -> Result<(), String> {
+        let mut doc = ProjectDocument::new("hidden_sub");
+        doc.layers.push(crate::timeline::document::Layer {
+            id: LayerId::new("l_hidden").map_err(|e| e.to_string())?,
+            name: "Hidden Subs".to_owned(),
+            visible: false,
+            muted: false,
+            locked: false,
+            clips: vec![Clip {
+                id: ClipId::new("c_hidden_todo").map_err(|e| e.to_string())?,
+                name: "Hidden TODO".to_owned(),
+                timeline_start: FrameIndex::new(0),
+                duration: FrameCount::new(60).map_err(|e| e.to_string())?,
+                effect_offset_frames: 0,
+                effect_duration_frames: None,
+                midpoints: Vec::new(),
+                kind: ClipKind::Subtitle(SubtitleProperties::new("TODO: hidden")),
+            }],
+        });
+        let options = QualityCheckOptions::default();
+        let hidden_report = check_draft_quality(&doc, None, None, 0, &options);
+        assert!(hidden_report.passed_required);
+
+        // 非表示レイヤーを表示化する提案では新規 PlaceholderSubtitle としてブロックされる
+        let mut shown = doc.clone();
+        shown.layers[0].visible = true;
+        let new_issues = find_new_required_quality_issues(&doc, &shown, None);
+        assert!(
+            new_issues
+                .iter()
+                .any(|i| i.category == QualityIssueCategory::PlaceholderSubtitle)
+        );
+
+        // 0 バイト残留ファイルがあってもコンタクトシート保存が正常復旧する
+        let sheet_opts = ContactSheetOptions {
+            max_frames: 1,
+            tile_width: 160,
+            tile_height: 90,
+            scene_ids: None,
+            save_to_managed_temp: true,
+            include_base64: false,
+        };
+        let scene_map = HashMap::new();
+        let first = render_draft_contact_sheet(&doc, &scene_map, None, 99, &sheet_opts, None)?;
+        let saved = first
+            .saved_path
+            .ok_or_else(|| "expected saved_path".to_owned())?;
+        let saved_path = std::path::PathBuf::from(&saved);
+        fs::write(&saved_path, []).map_err(|e| e.to_string())?;
+        assert_eq!(
+            fs::metadata(&saved_path).map_err(|e| e.to_string())?.len(),
+            0
+        );
+        let recovered = render_draft_contact_sheet(&doc, &scene_map, None, 99, &sheet_opts, None)?;
+        assert_eq!(recovered.saved_path.as_deref(), Some(saved.as_str()));
+        assert!(fs::metadata(&saved_path).map_err(|e| e.to_string())?.len() > 0);
+        let _ = fs::remove_file(&saved_path);
         Ok(())
     }
 }

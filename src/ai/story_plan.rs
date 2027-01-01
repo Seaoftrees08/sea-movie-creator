@@ -996,6 +996,16 @@ pub fn compile_story_plan_to_edit_command_with_locks(
             }
         }
     } else {
+        // 全体再コンパイル時にロック済み章を省略・改名・空化して削除するバイパスを防ぐ
+        if !host_locked_chapters.is_empty() {
+            let mut locked_ids: Vec<&str> =
+                host_locked_chapters.iter().map(String::as_str).collect();
+            locked_ids.sort_unstable();
+            return Err(StoryPlanError::LockedSceneViolation(format!(
+                "chapter `{}` is locked by host; full recompile is forbidden while chapters are locked (use target_scene_ids for unlocked scenes)",
+                locked_ids[0]
+            )));
+        }
         commands.push(EditCommand::SetProjectMeta {
             name: plan.project_name.clone(),
             resolution: None,
