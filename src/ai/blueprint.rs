@@ -1058,6 +1058,7 @@ fn build_title_subtitle_props(
         text_color: style.text_color(),
         outline_color: MovieStylePreset::outline_color(),
         outline_width: 3.0,
+        max_width_px: None,
         alignment: TextAlignment::Center,
         visual: VisualProperties {
             opacity: build_fade_opacity(dur, fade_in, fade_out, 1.0),
@@ -1081,6 +1082,7 @@ fn build_slide_subtitle_props(
         text_color: style.text_color(),
         outline_color: MovieStylePreset::outline_color(),
         outline_width: 2.5,
+        max_width_px: None,
         alignment: TextAlignment::Center,
         visual: VisualProperties {
             y: AnimatedParameter::constant(canvas_h * 0.36),

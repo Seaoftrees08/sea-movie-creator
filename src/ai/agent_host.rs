@@ -1303,7 +1303,9 @@ fn handle_follow_up_msg(
     }
     state.turn_step_count = 0;
     state.turn_tool_call_count = 0;
-    state.sandbox = DraftSandbox::new(payload.base_document);
+    state
+        .sandbox
+        .rebase_to_live_preserving_locks(payload.base_document);
     if !payload.attached_folders.is_empty() {
         let mut combined = state.attached_folders_raw.clone();
         combined.extend(payload.attached_folders.iter().cloned());
@@ -1963,30 +1965,52 @@ fn handle_agent_proposal(
         }
     };
 
-    // AI が verify_user_requirements を呼び忘れても、ホスト所有の確定要件がある場合は必ず検証する
-    if let Some(ref brief) = state.confirmed_brief {
+    // AI が検証ツールを呼び忘れても、確定要件および新規の必須品質違反をホスト側で必ず検証する
+    let is_empty_batch = matches!(&command, EditCommand::Batch { commands } if commands.is_empty());
+    if !is_empty_batch || state.confirmed_brief.is_some() {
         let mut preview_doc = state.sandbox.base_document().clone();
-        let mut dispatcher = crate::timeline::dispatcher::CommandDispatcher::new();
-        if let Err(err) = dispatcher.dispatch(&mut preview_doc, &command) {
-            let _ = event_tx.send(AgentHostEvent::AgentError {
-                code: "proposal_validation_failed".to_owned(),
-                message: err.to_string(),
-                recoverable: true,
-            });
-            return;
+        if !is_empty_batch {
+            let mut dispatcher = crate::timeline::dispatcher::CommandDispatcher::new();
+            if let Err(err) = dispatcher.dispatch(&mut preview_doc, &command) {
+                let _ = event_tx.send(AgentHostEvent::AgentError {
+                    code: "proposal_validation_failed".to_owned(),
+                    message: err.to_string(),
+                    recoverable: true,
+                });
+                return;
+            }
         }
-        let report = crate::ai::creative_brief::verify_document_against_brief(
-            &preview_doc,
-            Some(state.sandbox.base_document()),
-            brief,
-        );
-        if !report.passed_required {
-            let _ = event_tx.send(AgentHostEvent::AgentError {
-                code: "user_requirements_violated".to_owned(),
-                message: report.failure_summary(),
-                recoverable: true,
-            });
-            return;
+        if let Some(ref brief) = state.confirmed_brief {
+            let report = crate::ai::creative_brief::verify_document_against_brief(
+                &preview_doc,
+                Some(state.sandbox.base_document()),
+                brief,
+            );
+            if !report.passed_required {
+                let _ = event_tx.send(AgentHostEvent::AgentError {
+                    code: "user_requirements_violated".to_owned(),
+                    message: report.failure_summary(),
+                    recoverable: true,
+                });
+                return;
+            }
+        }
+        if !is_empty_batch {
+            let new_quality_issues = crate::ai::quality_review::find_new_required_quality_issues(
+                state.sandbox.base_document(),
+                &preview_doc,
+                state.confirmed_brief.as_ref(),
+            );
+            if !new_quality_issues.is_empty() {
+                let _ = event_tx.send(AgentHostEvent::AgentError {
+                    code: "draft_quality_gate_failed".to_owned(),
+                    message: crate::ai::quality_review::format_required_quality_gate_error(
+                        &new_quality_issues,
+                    ),
+                    recoverable: true,
+                });
+                return;
+            }
         }
     }
 

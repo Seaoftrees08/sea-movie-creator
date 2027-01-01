@@ -2744,6 +2744,19 @@ impl AppController {
             "\n\n※ 取り込み済みフォルダの添付を解除しました（編集・監査はプロジェクト内素材から継続可能）",
         );
         if plan.is_no_op() {
+            if let Err(msg) = self.validate_ai_plan_before_apply(&plan) {
+                self.ai_chat.pending_proposal = None;
+                self.ai_chat.last_error = Some(msg.clone());
+                self.ai_chat.push_turn_with_activity(
+                    AiRole::Assistant,
+                    msg.clone(),
+                    Some(AiTurnBadge::Error),
+                    activity,
+                );
+                self.ai_chat.status_banner.clone_from(&msg);
+                self.ai_chat.execution_state = AiExecutionState::Failed { summary: msg };
+                return;
+            }
             self.ai_chat.pending_proposal = None;
             let mut body = summary_markdown;
             if let Some(note) = folder_clear_note {
@@ -2824,6 +2837,44 @@ impl AppController {
         self.ai_chat.persist_session();
     }
 
+    fn validate_ai_plan_before_apply(&self, plan: &AiEditPlan) -> Result<(), String> {
+        let is_empty_batch = matches!(
+            &plan.command,
+            crate::timeline::command::EditCommand::Batch { commands } if commands.is_empty()
+        );
+        let mut preview_doc = self.document.clone();
+        if !is_empty_batch {
+            let mut disp = crate::timeline::dispatcher::CommandDispatcher::new();
+            disp.dispatch(&mut preview_doc, &plan.command)
+                .map_err(|err| format!("提案の事前検証に失敗しました: {err}"))?;
+        }
+        if let Some(ref brief) = self.ai_chat.confirmed_brief {
+            let report = crate::ai::creative_brief::verify_document_against_brief(
+                &preview_doc,
+                Some(&self.document),
+                brief,
+            );
+            if !report.passed_required {
+                return Err(report.failure_summary());
+            }
+        }
+        if !is_empty_batch {
+            let new_quality_issues = crate::ai::quality_review::find_new_required_quality_issues(
+                &self.document,
+                &preview_doc,
+                self.ai_chat.confirmed_brief.as_ref(),
+            );
+            if !new_quality_issues.is_empty() {
+                return Err(
+                    crate::ai::quality_review::format_required_quality_gate_error(
+                        &new_quality_issues,
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn apply_ai_plan_with_summary_and_activity(
         &mut self,
         plan: &AiEditPlan,
@@ -2831,45 +2882,20 @@ impl AppController {
         reply_note: Option<&str>,
         activity: Option<AiTurnActivitySummary>,
     ) -> Result<(), String> {
-        // Manual 承認・Autopilot の両経路で適用直前に確定要件を再検証する（提案後の手動編集違反を検出）
-        if let Some(ref brief) = self.ai_chat.confirmed_brief {
-            let mut preview_doc = self.document.clone();
-            let mut disp = crate::timeline::dispatcher::CommandDispatcher::new();
-            if let Err(err) = disp.dispatch(&mut preview_doc, &plan.command) {
-                let msg = format!("提案の事前検証に失敗しました: {err}");
-                self.ai_chat.last_error = Some(msg.clone());
-                self.ai_chat.push_turn_with_activity(
-                    AiRole::Assistant,
-                    msg.clone(),
-                    Some(AiTurnBadge::Error),
-                    activity,
-                );
-                self.ai_chat.status_banner.clone_from(&msg);
-                self.ai_chat.execution_state = AiExecutionState::Failed {
-                    summary: msg.clone(),
-                };
-                return Err(msg);
-            }
-            let report = crate::ai::creative_brief::verify_document_against_brief(
-                &preview_doc,
-                Some(&self.document),
-                brief,
+        // Manual 承認・Autopilot の両経路で適用直前に確定要件と必須品質ゲートを再検証する
+        if let Err(msg) = self.validate_ai_plan_before_apply(plan) {
+            self.ai_chat.last_error = Some(msg.clone());
+            self.ai_chat.push_turn_with_activity(
+                AiRole::Assistant,
+                msg.clone(),
+                Some(AiTurnBadge::Error),
+                activity,
             );
-            if !report.passed_required {
-                let msg = report.failure_summary();
-                self.ai_chat.last_error = Some(msg.clone());
-                self.ai_chat.push_turn_with_activity(
-                    AiRole::Assistant,
-                    msg.clone(),
-                    Some(AiTurnBadge::Error),
-                    activity,
-                );
-                self.ai_chat.status_banner.clone_from(&msg);
-                self.ai_chat.execution_state = AiExecutionState::Failed {
-                    summary: msg.clone(),
-                };
-                return Err(msg);
-            }
+            self.ai_chat.status_banner.clone_from(&msg);
+            self.ai_chat.execution_state = AiExecutionState::Failed {
+                summary: msg.clone(),
+            };
+            return Err(msg);
         }
         if let Err(err) = self.dispatch_command(&plan.command) {
             let msg = format!("提案の適用に失敗しました: {err}");
@@ -2947,6 +2973,8 @@ impl AppController {
         Ok(())
     }
 
+    // 空バッチ no-op 時の確定要件再検証・提案生成・エラー記録を 1 箇所にまとめるため許容
+    #[allow(clippy::too_many_lines)]
     fn finalize_ai_response(
         &mut self,
         prompt: &str,
@@ -2960,6 +2988,18 @@ impl AppController {
             .finalize_summary(self.ai_chat.elapsed_for_finalize(), false);
         match dry_run_validate(&self.document, raw_text) {
             Ok(plan) if plan.is_no_op() => {
+                if let Err(msg) = self.validate_ai_plan_before_apply(&plan) {
+                    self.ai_chat.last_error = Some(msg.clone());
+                    self.ai_chat.push_turn_with_activity(
+                        AiRole::Assistant,
+                        msg.clone(),
+                        Some(AiTurnBadge::Error),
+                        activity,
+                    );
+                    self.ai_chat.status_banner.clone_from(&msg);
+                    self.ai_chat.execution_state = AiExecutionState::Failed { summary: msg };
+                    return Ok(());
+                }
                 let note = plan
                     .reply_note
                     .as_deref()

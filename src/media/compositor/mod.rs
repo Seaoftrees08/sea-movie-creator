@@ -16,9 +16,9 @@ use crate::core::animation::EvaluationContext;
 use crate::core::color::RgbaColor;
 use crate::core::ids::AssetId;
 use crate::core::time::FrameIndex;
-use crate::media::decoder::VideoFrameBuffer;
+use crate::media::decoder::{FramePixelFormat, VideoFrameBuffer};
 use crate::media::visual_properties::{BlendMode, EvaluatedVisual};
-use crate::timeline::document::{AssetStatus, Clip, ClipKind, ProjectDocument};
+use crate::timeline::document::{AssetKind, AssetStatus, Clip, ClipKind, ProjectDocument};
 use texture_pool::{CompositorTargets, GpuTextureKey, GpuTexturePool};
 
 const SHADER_SOURCE: &str = include_str!("shaders/layer_composite.wgsl");
@@ -178,12 +178,241 @@ pub fn build_render_scene(
     }
 }
 
+/// GPU を使用せず純粋・安全な Rust で [`RenderScene`] を BGRA8 バッファへ合成する。
+///
+/// ヘッドレス環境や Q5 の `render_draft_contact_sheet` のフォールバック合成に使用します。
+#[must_use]
+// 出力座標とソース UV のアフィン逆写像および BGRA αブレンドを1関数で完結させるため許容
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+pub fn composite_render_scene_cpu(
+    scene: &RenderScene,
+    out_width: u32,
+    out_height: u32,
+) -> VideoFrameBuffer {
+    let w = out_width.clamp(1, 4096);
+    let h = out_height.clamp(1, 4096);
+    let mut out = VideoFrameBuffer::solid_bgra8(w, h, scene.background_color);
+    let out_wf = f64::from(w);
+    let out_hf = f64::from(h);
+
+    for item in &scene.layers {
+        if !item.visual.opacity.is_finite() {
+            continue;
+        }
+        let opacity = item.visual.opacity.clamp(0.0, 1.0);
+        if opacity <= 1e-4 {
+            continue;
+        }
+        let src = &item.source_buffer;
+        if src.width == 0 || src.height == 0 {
+            continue;
+        }
+        if item
+            .quad_vertices
+            .iter()
+            .any(|v| !v.ndc_pos[0].is_finite() || !v.ndc_pos[1].is_finite())
+        {
+            continue;
+        }
+
+        // NDC 頂点 [TL, TR, BR, BL] を出力ピクセル座標へ変換
+        let to_px = |ndc: [f32; 2]| -> (f64, f64) {
+            (
+                (f64::from(ndc[0]) * 0.5 + 0.5) * out_wf,
+                (0.5 - f64::from(ndc[1]) * 0.5) * out_hf,
+            )
+        };
+        let p0 = to_px(item.quad_vertices[0].ndc_pos);
+        let p1 = to_px(item.quad_vertices[1].ndc_pos);
+        let p2 = to_px(item.quad_vertices[2].ndc_pos);
+        let p3 = to_px(item.quad_vertices[3].ndc_pos);
+
+        let ux = p1.0 - p0.0;
+        let uy = p1.1 - p0.1;
+        let vx = p3.0 - p0.0;
+        let vy = p3.1 - p0.1;
+        let det = ux * vy - uy * vx;
+        if !det.is_finite() || det.abs() < 1e-6 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+
+        let raw_min_x = p0.0.min(p1.0).min(p2.0).min(p3.0).floor();
+        let raw_max_x = p0.0.max(p1.0).max(p2.0).max(p3.0).ceil();
+        let raw_min_y = p0.1.min(p1.1).min(p2.1).min(p3.1).floor();
+        let raw_max_y = p0.1.max(p1.1).max(p2.1).max(p3.1).ceil();
+        // 完全に画面外のクワッドは早期スキップする
+        if raw_max_x < 0.0 || raw_min_x >= out_wf || raw_max_y < 0.0 || raw_min_y >= out_hf {
+            continue;
+        }
+        let min_x = raw_min_x.clamp(0.0, out_wf - 1.0) as u32;
+        let max_x = raw_max_x.clamp(0.0, out_wf - 1.0) as u32;
+        let min_y = raw_min_y.clamp(0.0, out_hf - 1.0) as u32;
+        let max_y = raw_max_y.clamp(0.0, out_hf - 1.0) as u32;
+
+        let src_w = src.width as usize;
+        let src_h = src.height as usize;
+        let out_w_usize = w as usize;
+        let is_rgba = src.format == FramePixelFormat::Rgba8;
+        let brightness = if item.visual.brightness.is_finite() {
+            item.visual.brightness.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let contrast = if item.visual.contrast.is_finite() {
+            item.visual.contrast.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        let saturation = if item.visual.saturation.is_finite() {
+            item.visual.saturation.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        let hue_rad = if item.visual.hue_deg.is_finite() {
+            item.visual.hue_deg.to_radians()
+        } else {
+            0.0
+        };
+        let cos_h = hue_rad.cos();
+        let sin_h = hue_rad.sin();
+        let has_hue = hue_rad.abs() > 1e-4;
+        let inv_gamma = if item.visual.gamma.is_finite() && item.visual.gamma > 0.0 {
+            1.0 / item.visual.gamma.clamp(0.05, 5.0)
+        } else {
+            1.0
+        };
+        let has_color_adj = (brightness).abs() > 1e-4
+            || (contrast - 1.0).abs() > 1e-4
+            || (saturation - 1.0).abs() > 1e-4
+            || has_hue
+            || (inv_gamma - 1.0).abs() > 1e-4;
+
+        for oy in min_y..=max_y {
+            let py = f64::from(oy) + 0.5 - p0.1;
+            for ox in min_x..=max_x {
+                let px = f64::from(ox) + 0.5 - p0.0;
+                let u = (px * vy - py * vx) * inv_det;
+                let v = (ux * py - uy * px) * inv_det;
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    continue;
+                }
+                let sx = ((u * src_w as f64).floor() as usize).min(src_w - 1);
+                let sy = ((v * src_h as f64).floor() as usize).min(src_h - 1);
+                let sidx = (sy * src_w + sx) * 4;
+                if sidx + 3 >= src.data.len() {
+                    continue;
+                }
+                let sa = (f64::from(src.data[sidx + 3]) / 255.0) * opacity;
+                if sa <= 1e-4 {
+                    continue;
+                }
+                let didx = (oy as usize * out_w_usize + ox as usize) * 4;
+                if didx + 3 >= out.data.len() {
+                    continue;
+                }
+                let (mut sr, mut sg, mut sb) = if is_rgba {
+                    (
+                        f64::from(src.data[sidx]) / 255.0,
+                        f64::from(src.data[sidx + 1]) / 255.0,
+                        f64::from(src.data[sidx + 2]) / 255.0,
+                    )
+                } else {
+                    (
+                        f64::from(src.data[sidx + 2]) / 255.0,
+                        f64::from(src.data[sidx + 1]) / 255.0,
+                        f64::from(src.data[sidx]) / 255.0,
+                    )
+                };
+                if has_color_adj {
+                    // layer_composite.wgsl と同一順序: brightness/contrast → saturation → hue → clamp → gamma
+                    sr = (sr + brightness - 0.5) * contrast + 0.5;
+                    sg = (sg + brightness - 0.5) * contrast + 0.5;
+                    sb = (sb + brightness - 0.5) * contrast + 0.5;
+                    if (saturation - 1.0).abs() > 1e-4 {
+                        let luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                        sr = luma + (sr - luma) * saturation;
+                        sg = luma + (sg - luma) * saturation;
+                        sb = luma + (sb - luma) * saturation;
+                    }
+                    if has_hue {
+                        // Rodrigues 回転（軸 k = (1/√3, 1/√3, 1/√3)）
+                        const K: f64 = 0.577_350_27;
+                        let dot_k = K * (sr + sg + sb);
+                        let cx = K * (sb - sg);
+                        let cy = K * (sr - sb);
+                        let cz = K * (sg - sr);
+                        let nr = sr * cos_h + cx * sin_h + K * dot_k * (1.0 - cos_h);
+                        let ng = sg * cos_h + cy * sin_h + K * dot_k * (1.0 - cos_h);
+                        let nb = sb * cos_h + cz * sin_h + K * dot_k * (1.0 - cos_h);
+                        sr = nr;
+                        sg = ng;
+                        sb = nb;
+                    }
+                    sr = sr.clamp(0.0, 1.0);
+                    sg = sg.clamp(0.0, 1.0);
+                    sb = sb.clamp(0.0, 1.0);
+                    if (inv_gamma - 1.0).abs() > 1e-4 {
+                        sr = sr.powf(inv_gamma);
+                        sg = sg.powf(inv_gamma);
+                        sb = sb.powf(inv_gamma);
+                    }
+                }
+                let db = f64::from(out.data[didx]) / 255.0;
+                let dg = f64::from(out.data[didx + 1]) / 255.0;
+                let dr = f64::from(out.data[didx + 2]) / 255.0;
+                let (br, bg, bb) =
+                    blend_rgb_cpu(item.visual.blend_mode, (dr, dg, db), (sr, sg, sb));
+                let inv_a = 1.0 - sa;
+                out.data[didx] = ((bb * sa + db * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                out.data[didx + 1] =
+                    ((bg * sa + dg * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                out.data[didx + 2] =
+                    ((br * sa + dr * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                out.data[didx + 3] = ((sa + (f64::from(out.data[didx + 3]) / 255.0) * inv_a)
+                    * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    out
+}
+
+fn blend_rgb_cpu(mode: BlendMode, dst: (f64, f64, f64), src: (f64, f64, f64)) -> (f64, f64, f64) {
+    let ch = |d: f64, s: f64| -> f64 {
+        match mode {
+            BlendMode::Normal => s,
+            BlendMode::Add => (d + s).min(1.0),
+            BlendMode::Multiply => d * s,
+            BlendMode::Screen => 1.0 - (1.0 - d) * (1.0 - s),
+            BlendMode::Overlay => {
+                if d < 0.5 {
+                    2.0 * d * s
+                } else {
+                    1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+                }
+            }
+        }
+    };
+    (ch(dst.0, src.0), ch(dst.1, src.1), ch(dst.2, src.2))
+}
+
 const fn clip_contains_frame(clip: &Clip, frame: FrameIndex) -> bool {
     let start = clip.timeline_start.get();
     let end = start.saturating_add(clip.duration.get());
     frame.get() >= start && frame.get() < end
 }
 
+// Image/Video/Subtitle/Color/Shape の各クリップ種別を単一ディスパッチで変換するため許容
+#[allow(clippy::too_many_lines)]
 fn build_clip_layer_item(
     doc: &ProjectDocument,
     clip: &Clip,
@@ -247,24 +476,37 @@ fn build_clip_layer_item(
             }
             let evaluated = evaluate_visual_or_default(visual, ctx);
             let buffer = lookup_asset_frame(asset_id, 0)?;
-            Some(make_layer_item(
-                GpuTextureKey {
+            // プロキシ縮小ロード時も元アセット論理解像度でクワッド計算し、フル解像度描画と一致させる
+            let (quad_w, quad_h) = doc.assets.iter().find(|a| a.id == *asset_id).map_or(
+                (buffer.width, buffer.height),
+                |a| match a.kind {
+                    AssetKind::Image { width, height } if width > 0 && height > 0 => {
+                        (width, height)
+                    }
+                    _ => (buffer.width, buffer.height),
+                },
+            );
+            let quad_vertices =
+                compute_layer_quad_ndc(quad_w, quad_h, canvas_size.0, canvas_size.1, &evaluated);
+            Some(RenderLayerItem {
+                cache_key: GpuTextureKey {
                     asset_id: asset_id.clone(),
                     frame_index: 0,
                     width: buffer.width,
                     height: buffer.height,
                 },
-                buffer,
-                evaluated,
-                canvas_size,
-                false,
-            ))
+                source_buffer: buffer,
+                visual: evaluated,
+                quad_vertices,
+                is_missing_placeholder: false,
+            })
         }
         ClipKind::Subtitle(sub) => {
             let evaluated = evaluate_visual_or_default(&sub.visual, ctx);
             #[allow(clippy::cast_possible_truncation)]
             let font_size = sub.font_size.evaluate(ctx).unwrap_or(42.0).max(6.0) as f32;
-            let wrap_width = canvas_size.0.clamp(128, 3840);
+            let wrap_width =
+                super::subtitle_renderer::effective_subtitle_wrap_width(sub, canvas_size.0);
             let content_hash =
                 super::subtitle_renderer::subtitle_content_hash(sub, font_size, wrap_width);
             let buffer =
@@ -1045,6 +1287,99 @@ mod tests {
         assert_eq!(scene.layers[0].cache_key.asset_id, ok_id);
         assert!(!scene.layers[0].is_missing_placeholder);
         assert!(scene.layers[1].is_missing_placeholder);
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_compositor_blends_background_and_layer_buffer() -> Result<(), String> {
+        let fg = Arc::new(VideoFrameBuffer::solid_bgra8(
+            64,
+            64,
+            RgbaColor::new(255, 0, 0, 255),
+        ));
+        let visual = crate::media::visual_properties::EvaluatedVisual::from_components(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            crate::media::visual_properties::BlendMode::Normal,
+        );
+        let quad_vertices = compute_layer_quad_ndc(64, 64, 128, 128, &visual);
+        let scene = RenderScene {
+            project_width: 128,
+            project_height: 128,
+            background_color: RgbaColor::new(0, 0, 255, 255),
+            layers: vec![RenderLayerItem {
+                cache_key: GpuTextureKey {
+                    asset_id: AssetId::new("a_fg").map_err(|e| e.to_string())?,
+                    frame_index: 0,
+                    width: 64,
+                    height: 64,
+                },
+                source_buffer: fg,
+                visual,
+                quad_vertices,
+                is_missing_placeholder: false,
+            }],
+            has_missing_media: false,
+        };
+        let buf = composite_render_scene_cpu(&scene, 128, 128);
+        assert_eq!((buf.width, buf.height), (128, 128));
+        // 左上隅は青背景 (BGRA: 255, 0, 0, 255)
+        assert_eq!(&buf.data[0..4], &[255, 0, 0, 255]);
+        // 中央付近は赤前景 (BGRA: 0, 0, 255, 255)
+        let center_idx = (64 * 128 + 64) * 4;
+        assert_eq!(&buf.data[center_idx..center_idx + 4], &[0, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_compositor_applies_hue_rotation() -> Result<(), String> {
+        let fg = VideoFrameBuffer::solid_bgra8(64, 64, RgbaColor::new(255, 0, 0, 255));
+        let mut visual = crate::media::visual_properties::EvaluatedVisual::from_components(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            crate::media::visual_properties::BlendMode::Normal,
+        );
+        visual.hue_deg = 120.0;
+        let quad_vertices = compute_layer_quad_ndc(64, 64, 64, 64, &visual);
+        let scene = RenderScene {
+            project_width: 64,
+            project_height: 64,
+            background_color: RgbaColor::BLACK,
+            layers: vec![RenderLayerItem {
+                cache_key: GpuTextureKey {
+                    asset_id: AssetId::new("a_hue").map_err(|e| e.to_string())?,
+                    frame_index: 0,
+                    width: 64,
+                    height: 64,
+                },
+                source_buffer: Arc::new(fg),
+                visual,
+                quad_vertices,
+                is_missing_placeholder: false,
+            }],
+            has_missing_media: false,
+        };
+        let buf = composite_render_scene_cpu(&scene, 64, 64);
+        let center_idx = (32 * 64 + 32) * 4;
+        let b = buf.data[center_idx];
+        let g = buf.data[center_idx + 1];
+        let r = buf.data[center_idx + 2];
+        assert!(
+            g > r && g > b,
+            "expected hue-rotated green, got rgb=({r},{g},{b})"
+        );
         Ok(())
     }
 }

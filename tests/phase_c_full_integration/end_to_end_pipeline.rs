@@ -265,7 +265,12 @@ fn build_ai_batch_for_e2e(
                 effect_offset_frames: 0,
                 effect_duration_frames: None,
                 midpoints: Vec::new(),
-                kind: NewClipKind::Subtitle(SubtitleProperties::new("E2E Integration")),
+                kind: NewClipKind::Subtitle({
+                    let mut sub = SubtitleProperties::new("E2E");
+                    sub.font_size =
+                        sea_movie_creator::core::animation::AnimatedParameter::constant(18.0);
+                    sub
+                }),
             }),
         },
         EditCommand::AddClip {

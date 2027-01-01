@@ -1,5 +1,6 @@
 //! 動的自己記述ツールレジストリ (`HostToolRegistry`) および軽量 `DraftSandbox` 実行環境。
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -9,6 +10,14 @@ use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::ai::asset_analysis::{
+    AnalyzeImageCompositionArgs, FindSimilarAssetsArgs, execute_analyze_image_composition,
+    execute_find_similar_assets,
+};
+use crate::ai::audio_sync::{
+    AlignCutsToBeatsArgs, AnalyzeAudioBeatsArgs, ApplyAudioDuckingArgs,
+    execute_align_cuts_to_beats, execute_analyze_audio_beats, execute_apply_audio_ducking,
+};
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
 use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
@@ -27,9 +36,20 @@ use crate::ai::provider::{
     AgentRuntimeSettings, AiAgentTurnRequest, AiContentPart, AiError, AiProvider, AiTokenUsage,
     AiToolDefinition, AiTurnMessage, VisionPackingMode,
 };
+use crate::ai::quality_review::{
+    CompositeFrameCacheKey, ContactSheetOptions as DraftContactSheetOptions, QualityCheckOptions,
+    execute_check_draft_quality, execute_render_draft_contact_sheet,
+};
+use crate::ai::reference_style::{AnalyzeReferenceVideoArgs, execute_analyze_reference_video};
+use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
+use crate::ai::style_pack::{
+    ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
+};
 use crate::ai::timeline_query::execute_query_timeline_clips;
+use crate::ai::video_scenes::{DetectVideoScenesArgs, execute_detect_video_scenes};
 use crate::ai::vision_audit::{VisionAuditCache, execute_audit_timeline_slides};
 use crate::core::time::FrameIndex;
+use crate::media::decoder::VideoFrameBuffer;
 use crate::timeline::command::EditCommand;
 use crate::timeline::dispatcher::CommandDispatcher;
 use crate::timeline::document::ProjectDocument;
@@ -77,6 +97,8 @@ impl AgentToolDescriptor {
     }
 }
 
+const MAX_COMPOSITE_FRAME_CACHE_ENTRIES: usize = 64;
+
 /// 本番 `ProjectDocument` を汚さずに複数ステップの編集を積み上げて検証する軽量サンドボックス。
 #[derive(Debug, Clone)]
 pub struct DraftSandbox {
@@ -84,6 +106,13 @@ pub struct DraftSandbox {
     draft_doc: ProjectDocument,
     dispatcher: CommandDispatcher,
     accumulated_commands: Vec<EditCommand>,
+    draft_revision: u64,
+    applied_operations: HashMap<(String, String), (String, Value)>,
+    scene_clip_map: HashMap<String, Vec<String>>,
+    locked_chapters: HashSet<String>,
+    locked_scene_subtitles: HashMap<String, String>,
+    locked_scene_assets: HashMap<String, Vec<String>>,
+    composite_frame_cache: HashMap<CompositeFrameCacheKey, Arc<VideoFrameBuffer>>,
 }
 
 impl DraftSandbox {
@@ -96,6 +125,13 @@ impl DraftSandbox {
             draft_doc,
             dispatcher: CommandDispatcher::new(),
             accumulated_commands: Vec::new(),
+            draft_revision: 0,
+            applied_operations: HashMap::new(),
+            scene_clip_map: HashMap::new(),
+            locked_chapters: HashSet::new(),
+            locked_scene_subtitles: HashMap::new(),
+            locked_scene_assets: HashMap::new(),
+            composite_frame_cache: HashMap::new(),
         }
     }
 
@@ -111,11 +147,152 @@ impl DraftSandbox {
         &self.draft_doc
     }
 
+    /// 現在のドラフトリビジョン番号を返す。
+    #[must_use]
+    pub const fn draft_revision(&self) -> u64 {
+        self.draft_revision
+    }
+
+    /// 期待するドラフトリビジョン番号と一致するかを検証する。
+    ///
+    /// # Errors
+    ///
+    /// 指定された期待版と現在の版が異なる場合にエラーを返す。
+    pub fn check_expected_revision(&self, expected: Option<u64>) -> Result<(), String> {
+        if let Some(exp) = expected
+            && exp != self.draft_revision
+        {
+            return Err(format!(
+                "stale draft_revision: expected {exp}, actual {}",
+                self.draft_revision
+            ));
+        }
+        Ok(())
+    }
+
+    /// ツール名＋引数 JSON から冪等フィンガープリントを生成する共通ヘルパー。
+    ///
+    /// # Errors
+    ///
+    /// 引数 JSON のシリアライズ失敗時にエラーを返す。
+    pub fn operation_fingerprint(tool_name: &str, args: &Value) -> Result<String, String> {
+        let serialized = serde_json::to_string(args).map_err(|e| e.to_string())?;
+        Ok(format!("{tool_name}::{serialized}"))
+    }
+
+    /// ツール名＋冪等操作 ID の重複・引数衝突を確認する。
+    ///
+    /// 同一 `(tool_name, operation_id)` かつ同一引数なら前回結果 `Ok(Some(...))` を返し、
+    /// 異なる引数ならエラーを返します。別ツール間の `operation_id` 衝突も防ぎます。
+    ///
+    /// # Errors
+    ///
+    /// 同じ `(tool_name, operation_id)` で異なる引数が送られた場合にエラーを返す。
+    pub fn check_or_replay_operation(
+        &self,
+        tool_name: &str,
+        op_id: Option<&str>,
+        args_fingerprint: &str,
+    ) -> Result<Option<Value>, String> {
+        let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let key = (tool_name.to_owned(), id.to_owned());
+        let Some((prev_fp, prev_result)) = self.applied_operations.get(&key) else {
+            return Ok(None);
+        };
+        if prev_fp == args_fingerprint {
+            Ok(Some(prev_result.clone()))
+        } else {
+            Err(format!(
+                "operation_id `{id}` for tool `{tool_name}` was already used with different arguments"
+            ))
+        }
+    }
+
+    /// ツール名＋冪等操作 ID と実行結果を記録する。
+    pub fn record_operation(
+        &mut self,
+        tool_name: &str,
+        op_id: Option<&str>,
+        args_fingerprint: String,
+        result: Value,
+    ) {
+        if let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.applied_operations.insert(
+                (tool_name.to_owned(), id.to_owned()),
+                (args_fingerprint, result),
+            );
+        }
+    }
+
+    /// 現在のドラフトにおけるシーン ID からクリップ ID 一覧への対応表を返す。
+    #[must_use]
+    pub const fn scene_clip_map(&self) -> &HashMap<String, Vec<String>> {
+        &self.scene_clip_map
+    }
+
+    /// シーン ID からクリップ ID 一覧への対応表を更新する。
+    pub fn set_scene_clip_map(&mut self, map: HashMap<String, Vec<String>>) {
+        self.scene_clip_map = map;
+    }
+
+    /// ホスト側でロック済みの章 ID 集合を返す。
+    #[must_use]
+    pub const fn locked_chapters(&self) -> &HashSet<String> {
+        &self.locked_chapters
+    }
+
+    /// 章 ID をロック済みとして登録する。
+    pub fn lock_chapter(&mut self, chapter_id: impl Into<String>) {
+        self.locked_chapters.insert(chapter_id.into());
+    }
+
+    /// ホスト側でロック済みのシーン字幕テキスト対応表を返す。
+    #[must_use]
+    pub const fn locked_scene_subtitles(&self) -> &HashMap<String, String> {
+        &self.locked_scene_subtitles
+    }
+
+    /// シーンの確定字幕テキストをロック済みとして登録する。
+    pub fn lock_scene_subtitle(&mut self, scene_id: impl Into<String>, text: impl Into<String>) {
+        self.locked_scene_subtitles
+            .insert(scene_id.into(), text.into());
+    }
+
+    /// ホスト側でロック済みのシーン素材 ID 一覧対応表を返す。
+    #[must_use]
+    pub const fn locked_scene_assets(&self) -> &HashMap<String, Vec<String>> {
+        &self.locked_scene_assets
+    }
+
+    /// シーンの使用素材 ID 一覧をロック済みとして登録する。
+    pub fn lock_scene_assets(&mut self, scene_id: impl Into<String>, asset_ids: Vec<String>) {
+        self.locked_scene_assets.insert(scene_id.into(), asset_ids);
+    }
+
+    /// 上限付きコンタクトシート合成フレームキャッシュへの可変参照を返す。
+    pub fn composite_frame_cache_mut(
+        &mut self,
+    ) -> &mut HashMap<CompositeFrameCacheKey, Arc<VideoFrameBuffer>> {
+        if self.composite_frame_cache.len() > MAX_COMPOSITE_FRAME_CACHE_ENTRIES {
+            self.composite_frame_cache.clear();
+        }
+        &mut self.composite_frame_cache
+    }
+
     /// ドラフト状態を現在のライブドキュメント状態へリセットし、蓄積コマンドも破棄する。
     pub fn reset(&mut self) {
         self.draft_doc = self.base_doc.clone();
         self.dispatcher.clear_history();
         self.accumulated_commands.clear();
+        self.draft_revision = 0;
+        self.applied_operations.clear();
+        self.scene_clip_map.clear();
+        self.locked_chapters.clear();
+        self.locked_scene_subtitles.clear();
+        self.locked_scene_assets.clear();
+        self.composite_frame_cache.clear();
     }
 
     /// 外部でライブドキュメントが更新された場合（承認適用後など）に新しい基点へ同期リセットする。
@@ -124,6 +301,34 @@ impl DraftSandbox {
         self.draft_doc = live_doc;
         self.dispatcher.clear_history();
         self.accumulated_commands.clear();
+        self.draft_revision = 0;
+        self.applied_operations.clear();
+        self.scene_clip_map.clear();
+        self.locked_chapters.clear();
+        self.locked_scene_subtitles.clear();
+        self.locked_scene_assets.clear();
+        self.composite_frame_cache.clear();
+    }
+
+    /// フォローアップターン向けに、ホスト側ロック台帳と現存クリップ対応表を保持したままライブ文書へ再同期する。
+    pub fn rebase_to_live_preserving_locks(&mut self, live_doc: ProjectDocument) {
+        let live_clip_ids: HashSet<&str> = live_doc
+            .layers
+            .iter()
+            .flat_map(|l| l.clips.iter())
+            .map(|c| c.id.as_str())
+            .collect();
+        self.scene_clip_map.retain(|_, ids| {
+            ids.retain(|id| live_clip_ids.contains(id.as_str()));
+            !ids.is_empty()
+        });
+        self.base_doc = live_doc.clone();
+        self.draft_doc = live_doc;
+        self.dispatcher.clear_history();
+        self.accumulated_commands.clear();
+        self.draft_revision = 0;
+        self.applied_operations.clear();
+        self.composite_frame_cache.clear();
     }
 
     /// 編集コマンドをドラフトへ適用し、整合性が取れた場合のみ蓄積リストへ記録する。
@@ -136,6 +341,25 @@ impl DraftSandbox {
             .dispatch(&mut self.draft_doc, &cmd)
             .map_err(|e| e.to_string())?;
         flatten_append_commands(&mut self.accumulated_commands, cmd);
+        self.draft_revision = self.draft_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// 失敗時にドラフト文書・蓄積コマンド・リビジョンを操作前へ完全復元してコマンドを適用する。
+    ///
+    /// # Errors
+    ///
+    /// 検証・実行エラー時は操作前のスナップショットへ戻したうえでエラーを返す。
+    pub fn apply_command_atomic(&mut self, cmd: EditCommand) -> Result<(), String> {
+        let prev_doc = self.draft_doc.clone();
+        let prev_cmds = self.accumulated_commands.clone();
+        let prev_rev = self.draft_revision;
+        if let Err(err) = self.apply_command(cmd) {
+            self.draft_doc = prev_doc;
+            self.accumulated_commands = prev_cmds;
+            self.draft_revision = prev_rev;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -283,6 +507,18 @@ impl HostToolRegistry {
         reg.register(Box::new(ValidateCreativeBriefTool));
         reg.register(Box::new(VerifyUserRequirementsTool));
         reg.register(Box::new(SearchEditingKnowledgeTool));
+        reg.register(Box::new(CompileStoryPlanTool));
+        reg.register(Box::new(GetStylePresetTool));
+        reg.register(Box::new(ApplySceneLayoutTool));
+        reg.register(Box::new(CheckDraftQualityTool));
+        reg.register(Box::new(RenderDraftContactSheetTool));
+        reg.register(Box::new(AnalyzeImageCompositionTool));
+        reg.register(Box::new(FindSimilarAssetsTool));
+        reg.register(Box::new(AnalyzeAudioBeatsTool));
+        reg.register(Box::new(AlignCutsToBeatsTool));
+        reg.register(Box::new(ApplyAudioDuckingTool));
+        reg.register(Box::new(AnalyzeReferenceVideoTool));
+        reg.register(Box::new(DetectVideoScenesTool));
         reg
     }
 
@@ -322,12 +558,52 @@ impl HostToolRegistry {
         args: &Value,
         ctx: &mut ToolExecutionContext<'_>,
     ) -> Result<Value, String> {
-        let (_, tool) = self
+        let (desc, tool) = self
             .tools
             .iter()
             .find(|(d, _)| d.name == name)
             .ok_or_else(|| format!("unknown host tool `{name}`"))?;
-        tool.execute(args, ctx)
+
+        if desc.safety_class != ToolSafetyClass::DraftMutation {
+            return tool.execute(args, ctx);
+        }
+
+        // DraftMutation 共通ミドルウェア: 型検証 → リプレイ優先 → 版検証 → スナップショット原子実行 → 記録
+        let op_id = args.get("operation_id").and_then(Value::as_str);
+        let expected_rev = match args.get("expected_draft_revision") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(
+                        "invalid expected_draft_revision: must be a non-negative integer"
+                            .to_owned(),
+                    );
+                }
+            },
+        };
+        let fingerprint = DraftSandbox::operation_fingerprint(name, args)?;
+
+        if let Some(replayed) = ctx
+            .sandbox
+            .check_or_replay_operation(name, op_id, &fingerprint)?
+        {
+            return Ok(replayed);
+        }
+        ctx.sandbox.check_expected_revision(expected_rev)?;
+
+        let prev_sandbox = ctx.sandbox.clone();
+        match tool.execute(args, ctx) {
+            Ok(result) => {
+                ctx.sandbox
+                    .record_operation(name, op_id, fingerprint, result.clone());
+                Ok(result)
+            }
+            Err(err) => {
+                *ctx.sandbox = prev_sandbox;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1120,17 +1396,20 @@ impl AgentTool for CompileMovieBlueprintTool {
         let replace_draft = args["replace_draft"].as_bool().unwrap_or(true);
         (ctx.on_progress)("構成プランをタイムラインへコンパイル中...");
 
+        // 失敗時に既存下書きを破壊しないよう、先にコンパイルを完了させてから置換する
+        let compile_base = if replace_draft {
+            ctx.sandbox.base_document()
+        } else {
+            ctx.sandbox.draft_document()
+        };
+        let compiled =
+            compile_blueprint_to_edit_command(compile_base, &blueprint, Some(ctx.folder_scope))
+                .map_err(|e| e.to_string())?;
+
         if replace_draft {
             ctx.sandbox.reset();
         }
-        let compiled = compile_blueprint_to_edit_command(
-            ctx.sandbox.draft_document(),
-            &blueprint,
-            Some(ctx.folder_scope),
-        )
-        .map_err(|e| e.to_string())?;
-
-        ctx.sandbox.apply_command(compiled.command)?;
+        ctx.sandbox.apply_command_atomic(compiled.command)?;
         Ok(json!({
             "compiled": true,
             "summary": compiled.summary,
@@ -1499,6 +1778,321 @@ impl AgentTool for SearchEditingKnowledgeTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_search_editing_knowledge(args, ctx)
+    }
+}
+
+struct CompileStoryPlanTool;
+
+impl AgentTool for CompileStoryPlanTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(CompileStoryPlanArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "compile_story_plan".to_owned(),
+            category: "storyboard".to_owned(),
+            description: "絵コンテ (StoryPlan) を有理数 FPS で決定論尺配分し、全体または指定シーン (`target_scene_ids`) のみを DraftSandbox へコンパイルします。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_compile_story_plan(args, ctx)
+    }
+}
+
+struct GetStylePresetTool;
+
+impl AgentTool for GetStylePresetTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(GetStylePresetArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "get_style_preset".to_owned(),
+            category: "design".to_owned(),
+            description: "同梱のスタイルパック（012 互換 3 種＋Q4 追加 3 種）と対応レイアウト一覧を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_get_style_preset(args, ctx)
+    }
+}
+
+struct ApplySceneLayoutTool;
+
+impl AgentTool for ApplySceneLayoutTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(ApplySceneLayoutArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "apply_scene_layout".to_owned(),
+            category: "design".to_owned(),
+            description: "対象クリップへスタイルパック・レイアウト（全画面／左右分割／余白額縁／複数写真グリッド）と実フォント計測に基づく字幕フィット配置を適用します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_apply_scene_layout(args, ctx)
+    }
+}
+
+struct CheckDraftQualityTool;
+
+impl AgentTool for CheckDraftQualityTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(QualityCheckOptions))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "check_draft_quality".to_owned(),
+            category: "review".to_owned(),
+            description: "下書きタイムラインの字幕重なり・安全領域はみ出し・フォントサイズ・読み速度・仮字幕・短尺・空白・音割れリスク・確定要件違反を定量検査します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_check_draft_quality(args, ctx)
+    }
+}
+
+struct RenderDraftContactSheetTool;
+
+impl AgentTool for RenderDraftContactSheetTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(DraftContactSheetOptions))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "render_draft_contact_sheet".to_owned(),
+            category: "review".to_owned(),
+            description: "CPU ソフトウェア合成を用いて下書き代表フレーム（字幕合成済み）のコンタクトシート PNG を生成します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_render_draft_contact_sheet(args, ctx)
+    }
+}
+
+struct AnalyzeImageCompositionTool;
+
+impl AgentTool for AnalyzeImageCompositionTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AnalyzeImageCompositionArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "analyze_image_composition".to_owned(),
+            category: "analysis".to_owned(),
+            description: "画像アセットをローカル解析し、被写体保護領域候補・余白静けさスコア・推奨ズーム中心・信頼度を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_analyze_image_composition(args, ctx)
+    }
+}
+
+struct FindSimilarAssetsTool;
+
+impl AgentTool for FindSimilarAssetsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(FindSimilarAssetsArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "find_similar_assets".to_owned(),
+            category: "analysis".to_owned(),
+            description: "64bit dHash で類似画像グループを検出し、確定要件の必須素材を保護しつつ削除候補と未解析画像を返します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_find_similar_assets(args, ctx)
+    }
+}
+
+struct AnalyzeAudioBeatsTool;
+
+impl AgentTool for AnalyzeAudioBeatsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AnalyzeAudioBeatsArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "analyze_audio_beats".to_owned(),
+            category: "audio".to_owned(),
+            description:
+                "音声アセットから拍候補・BPM・音量（ピーク/RMS）・信頼度をローカル解析します。"
+                    .to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_analyze_audio_beats(args, ctx)
+    }
+}
+
+struct AlignCutsToBeatsTool;
+
+impl AgentTool for AlignCutsToBeatsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AlignCutsToBeatsArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "align_cuts_to_beats".to_owned(),
+            category: "audio".to_owned(),
+            description: "保護クリップと固定区間を維持したまま、許容ずれ幅内で隣接カット境界を拍候補へ吸着させます。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_align_cuts_to_beats(args, ctx)
+    }
+}
+
+struct ApplyAudioDuckingTool;
+
+impl AgentTool for ApplyAudioDuckingTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(ApplyAudioDuckingArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "apply_audio_ducking".to_owned(),
+            category: "audio".to_owned(),
+            description: "発話区間のみ滑らかなフェードを伴って BGM 音量ゲインを減衰させるキーフレームを適用します。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_apply_audio_ducking(args, ctx)
+    }
+}
+
+struct AnalyzeReferenceVideoTool;
+
+impl AgentTool for AnalyzeReferenceVideoTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(AnalyzeReferenceVideoArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "analyze_reference_video".to_owned(),
+            category: "analysis".to_owned(),
+            description: "参考動画からカット長分布・代表配色・テンポ感の集計特徴のみを抽出します。"
+                .to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_analyze_reference_video(args, ctx)
+    }
+}
+
+struct DetectVideoScenesTool;
+
+impl AgentTool for DetectVideoScenesTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        static SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = SCHEMA
+            .get_or_init(|| {
+                serde_json::to_value(schema_for!(DetectVideoScenesArgs))
+                    .unwrap_or_else(|_| json!({ "type": "object" }))
+            })
+            .clone();
+        AgentToolDescriptor {
+            name: "detect_video_scenes".to_owned(),
+            category: "analysis".to_owned(),
+            description: "動画アセットの指定範囲からシーン境界候補・代表コマ時刻・動きエネルギーを検出します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema,
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_detect_video_scenes(args, ctx)
     }
 }
 

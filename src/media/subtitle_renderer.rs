@@ -64,6 +64,40 @@ pub fn render_subtitle_cached(
     }
 }
 
+/// 実フォントと折り返し幅で計測した字幕レイアウト寸法。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleLayoutMetrics {
+    /// 折り返し後の行数。
+    pub line_count: usize,
+    /// 縁取りパディングを含む計測幅（px）。
+    pub measured_width_px: u32,
+    /// 縁取りパディングを含む計測高さ（px）。
+    pub measured_height_px: u32,
+    /// 計測に使用したフォントサイズ（px）。
+    pub font_size_px: f32,
+    /// 計測に使用した折り返し幅（px）。
+    pub wrap_width_px: u32,
+    /// 要求されたフォントファミリ名。
+    pub requested_font_family: String,
+    /// 明示フォントファミリが見つからず代替書体で計測された可能性が高いか。
+    pub fallback_used: bool,
+}
+
+/// グローバルの字幕レンダラを使用して実フォント基準の字幕レイアウト寸法を計測する。
+#[must_use]
+pub fn measure_subtitle_layout(
+    sub: &SubtitleProperties,
+    font_size: f32,
+    max_width: u32,
+) -> SubtitleLayoutMetrics {
+    match GLOBAL_SUBTITLE_RENDERER.lock() {
+        Ok(mut renderer) => renderer.measure_subtitle(sub, font_size, max_width),
+        Err(poisoned) => poisoned
+            .into_inner()
+            .measure_subtitle(sub, font_size, max_width),
+    }
+}
+
 /// 標準プリセット・OS 導入フォント・キャッシュ済み Google Fonts を統合したフォント候補一覧を返す。
 #[must_use]
 pub fn list_available_font_families() -> Vec<FontCatalogEntry> {
@@ -108,6 +142,28 @@ impl Default for SubtitleRenderer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 字幕折り返し幅の共通正規化ヘルパー（`compositor` / `surface_bridge` / `canvas_ops` / `quality_review` で共有）。
+#[must_use]
+pub fn effective_subtitle_wrap_width(sub: &SubtitleProperties, canvas_w: u32) -> u32 {
+    sub.max_width_px
+        .map_or_else(|| canvas_w.clamp(64, 4096), |w| w.clamp(64, 4096))
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3000..=0x303F
+                | 0x3040..=0x309F
+                | 0x30A0..=0x30FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFFEF
+        )
+    })
 }
 
 impl SubtitleRenderer {
@@ -186,6 +242,126 @@ impl SubtitleRenderer {
         frame
     }
 
+    /// 実フォントのシェーピング結果から字幕の行数・幅・高さを計測する。
+    #[must_use]
+    // cosmic_text の f32 レイアウト座標を px 整数へ丸めるため許容
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn measure_subtitle(
+        &mut self,
+        sub: &SubtitleProperties,
+        font_size: f32,
+        max_width: u32,
+    ) -> SubtitleLayoutMetrics {
+        let size_px = if font_size.is_finite() {
+            font_size.clamp(6.0, 240.0)
+        } else {
+            42.0
+        };
+        let wrap_width = max_width.clamp(64, 4096);
+        let requested_font_family = sub.font_family.trim().to_owned();
+        let mut fallback_used = self.is_font_fallback_likely(&requested_font_family);
+
+        if sub.text.trim().is_empty() {
+            return SubtitleLayoutMetrics {
+                line_count: 0,
+                measured_width_px: 0,
+                measured_height_px: 0,
+                font_size_px: size_px,
+                wrap_width_px: wrap_width,
+                requested_font_family,
+                fallback_used,
+            };
+        }
+
+        let line_height = (size_px * 1.35).max(8.0);
+        let outline_px = if sub.outline_width.is_finite() {
+            sub.outline_width.clamp(0.0, 16.0)
+        } else {
+            0.0
+        };
+        let pad = outline_pad_px(outline_px);
+        let content_wrap_width = wrap_width.saturating_sub(pad.saturating_mul(2)).max(32);
+
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size_px, line_height));
+        let mut borrowed = buffer.borrow_with(&mut self.font_system);
+        // u32 折り返し幅は画面解像度範囲内で f32 へ安全に変換可能
+        #[allow(clippy::cast_precision_loss)]
+        borrowed.set_size(Some(content_wrap_width as f32), None);
+        let family = resolve_font_family(&sub.font_family);
+        let align = match sub.alignment {
+            TextAlignment::Left => Align::Left,
+            TextAlignment::Center => Align::Center,
+            TextAlignment::Right => Align::Right,
+        };
+        borrowed.set_text(
+            &sub.text,
+            &Attrs::new().family(family),
+            Shaping::Advanced,
+            Some(align),
+        );
+        borrowed.shape_until_scroll(true);
+
+        let mut line_count = 0_usize;
+        let mut total_glyphs = 0_usize;
+        let mut max_line_w = 0.0_f32;
+        let mut max_bottom = 0.0_f32;
+        for run in borrowed.layout_runs() {
+            line_count += 1;
+            total_glyphs += run.glyphs.len();
+            max_line_w = max_line_w.max(run.line_w);
+            max_bottom = max_bottom.max(run.line_top + run.line_height);
+        }
+
+        let mut measured_width_px = if line_count == 0 {
+            0
+        } else {
+            (max_line_w.ceil().max(1.0) as u32).saturating_add(pad * 2)
+        };
+        let mut measured_height_px = if line_count == 0 {
+            0
+        } else {
+            (max_bottom.ceil().max(line_height) as u32).saturating_add(pad * 2)
+        };
+
+        // ヘッドレス環境等で非空白テキストのグリフ解決に失敗した場合のみ決定論的フロア推定を使う
+        let has_visible_chars = sub.text.chars().any(|c| !c.is_whitespace());
+        let cjk_missing = contains_cjk(&sub.text) && max_line_w < size_px * 0.5;
+        if has_visible_chars && (line_count == 0 || total_glyphs == 0 || cjk_missing) {
+            let (est_lines, est_w, est_h) = estimate_subtitle_metrics_fallback(
+                &sub.text,
+                size_px,
+                line_height,
+                content_wrap_width,
+            );
+            line_count = est_lines;
+            // 1 行折り返し不可時の幅超過を隠さないよう wrap_width でクランプしない
+            measured_width_px = est_w.saturating_add(pad * 2);
+            measured_height_px = est_h.saturating_add(pad * 2);
+            fallback_used = true;
+        }
+
+        SubtitleLayoutMetrics {
+            line_count,
+            measured_width_px,
+            measured_height_px,
+            font_size_px: size_px,
+            wrap_width_px: wrap_width,
+            requested_font_family,
+            fallback_used,
+        }
+    }
+
+    fn is_font_fallback_likely(&self, requested: &str) -> bool {
+        let lower = requested.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "serif" || lower == "sans-serif" || lower == "monospace" {
+            return false;
+        }
+        !self
+            .available_font_families()
+            .iter()
+            .any(|entry| entry.is_local && entry.family.eq_ignore_ascii_case(requested.trim()))
+    }
+
     /// キャッシュを介さず字幕テキストと縁取りを BGRA8 バッファへ直接描画する。
     #[must_use]
     pub fn render_subtitle(
@@ -198,13 +374,22 @@ impl SubtitleRenderer {
             return VideoFrameBuffer::solid_bgra8(2, 2, RgbaColor::TRANSPARENT);
         }
 
-        let size_px = font_size.clamp(6.0, 240.0);
+        let size_px = if font_size.is_finite() {
+            font_size.clamp(6.0, 240.0)
+        } else {
+            42.0
+        };
         let line_height = (size_px * 1.35).max(8.0);
         let wrap_width = max_width.clamp(64, 4096);
-        let outline_px = sub.outline_width.clamp(0.0, 16.0);
+        let outline_px = if sub.outline_width.is_finite() {
+            sub.outline_width.clamp(0.0, 16.0)
+        } else {
+            0.0
+        };
         let pad = outline_pad_px(outline_px);
+        let content_wrap_width = wrap_width.saturating_sub(pad.saturating_mul(2)).max(32);
 
-        let raster = self.rasterize_text_glyphs(sub, size_px, line_height, wrap_width, pad);
+        let raster = self.rasterize_text_glyphs(sub, size_px, line_height, content_wrap_width, pad);
         let Some(bounds) = raster.bounds else {
             return VideoFrameBuffer::solid_bgra8(2, 2, RgbaColor::TRANSPARENT);
         };
@@ -534,6 +719,54 @@ fn outline_width_quantized(width: f32) -> u32 {
     (width.clamp(0.0, 100.0) * 10.0).round() as u32
 }
 
+// フォント欠落環境（ヘッドレス Linux CI 等）向けの文字幅ベース決定論折り返し推定
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn estimate_subtitle_metrics_fallback(
+    text: &str,
+    size_px: f32,
+    line_height: f32,
+    content_wrap_width: u32,
+) -> (usize, u32, u32) {
+    let wrap_f = content_wrap_width.max(32) as f32;
+    let mut lines = 0_usize;
+    let mut max_w = 0.0_f32;
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            lines += 1;
+            continue;
+        }
+        let mut cur_w = 0.0_f32;
+        let mut line_started = false;
+        for ch in raw_line.chars() {
+            let adv = if ch.is_ascii() {
+                size_px * 0.55
+            } else {
+                size_px
+            };
+            if line_started && cur_w + adv > wrap_f {
+                lines += 1;
+                max_w = max_w.max(cur_w);
+                cur_w = adv;
+            } else {
+                cur_w += adv;
+                line_started = true;
+            }
+        }
+        if line_started {
+            lines += 1;
+            max_w = max_w.max(cur_w);
+        }
+    }
+    let final_lines = lines.max(1);
+    let est_w = max_w.ceil().max(1.0) as u32;
+    let est_h = (line_height * final_lines as f32).ceil().max(line_height) as u32;
+    (final_lines, est_w, est_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +783,7 @@ mod tests {
             text_color: RgbaColor::new(255, 255, 255, 255),
             outline_color: RgbaColor::new(255, 0, 0, 255),
             outline_width: 3.0,
+            max_width_px: None,
             alignment: TextAlignment::Center,
             visual: VisualProperties::default(),
         };
@@ -588,5 +822,33 @@ mod tests {
         let frame = renderer.render_subtitle(&sub, 32.0, 640);
         assert_eq!((frame.width, frame.height), (2, 2));
         assert!(frame.data.as_chunks::<4>().0.iter().all(|px| px[3] == 0));
+    }
+
+    #[test]
+    fn measure_subtitle_grows_with_text_and_wraps_on_narrow_width() {
+        let mut renderer = SubtitleRenderer::new();
+        let short = SubtitleProperties::new("短い字幕");
+        let long =
+            SubtitleProperties::new("とても長い日本語の字幕テキストで自動改行を確認する文章です");
+        let m_short = renderer.measure_subtitle(&short, 40.0, 1200);
+        let m_long_wide = renderer.measure_subtitle(&long, 40.0, 1200);
+        let m_long_narrow = renderer.measure_subtitle(&long, 40.0, 320);
+        let m_big = renderer.measure_subtitle(&short, 72.0, 1200);
+
+        assert!(m_short.line_count >= 1);
+        assert!(m_long_wide.measured_width_px > m_short.measured_width_px);
+        assert!(m_long_narrow.line_count > m_long_wide.line_count);
+        assert!(m_big.measured_height_px > m_short.measured_height_px);
+        assert!(!m_short.fallback_used);
+
+        let missing_font = SubtitleProperties {
+            font_family: "NonExistentFontXYZ_999".to_owned(),
+            ..short
+        };
+        assert!(
+            renderer
+                .measure_subtitle(&missing_font, 40.0, 800)
+                .fallback_used
+        );
     }
 }

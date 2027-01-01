@@ -4,6 +4,13 @@ mod p018_harness;
 mod q0_baseline;
 mod q1_requirements;
 mod q2_knowledge;
+mod q3_storyboard;
+mod q4_design;
+mod q5_review;
+mod q6_assets;
+mod q7_audio_sync;
+mod q8_reference_style;
+mod q9_video_scenes;
 
 use std::collections::BTreeMap;
 use std::fs;
