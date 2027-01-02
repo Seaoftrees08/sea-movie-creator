@@ -19,7 +19,9 @@ use crate::ai::audio_sync::{
     execute_align_cuts_to_beats, execute_analyze_audio_beats, execute_apply_audio_ducking,
 };
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
-use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
+use crate::ai::bulk_edit::{
+    execute_batch_delete_clips, execute_batch_update_clips, execute_batch_update_subtitles,
+};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
 use crate::ai::context_builder::build_timeline_context;
 use crate::ai::creative_brief::{
@@ -501,6 +503,8 @@ impl HostToolRegistry {
         reg.register(Box::new(CompileMovieBlueprintTool));
         reg.register(Box::new(BatchUpdateSubtitlesTool));
         reg.register(Box::new(BatchUpdateClipsTool));
+        reg.register(Box::new(BatchDeleteClipsTool));
+        reg.register(Box::new(InstallGoogleFontTool));
         reg.register(Box::new(ApplyDraftEditCommandTool));
         reg.register(Box::new(ResetDraftToLiveTool));
         reg.register(Box::new(ValidateDraftPlanTool));
@@ -2105,6 +2109,107 @@ impl AgentTool for DetectVideoScenesTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_detect_video_scenes(args, ctx)
+    }
+}
+
+struct BatchDeleteClipsTool;
+
+impl AgentTool for BatchDeleteClipsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "batch_delete_clips".to_owned(),
+            category: "timeline_edit".to_owned(),
+            description: "既存 bulk_edit 共通の filter 構造で不要・重複クリップを DraftSandbox から一括削除します（肯定的な絞り込み条件が 1 つ以上必須・保護クリップとロックレイヤーは自動スキップ）。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["filter"],
+                "properties": {
+                    "filter": {
+                        "type": "object",
+                        "description": "少なくとも 1 つの肯定的な絞り込み条件（clip_ids / layer_ids / layer_names / include_name_prefixes / time_range_frames / kinds）が必須。",
+                        "properties": {
+                            "clip_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_names": { "type": "array", "items": { "type": "string" } },
+                            "include_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "exclude_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "time_range_frames": {
+                                "type": "object",
+                                "properties": {
+                                    "start": { "type": "integer", "minimum": 0 },
+                                    "end": { "type": "integer", "minimum": 0 }
+                                }
+                            },
+                            "kinds": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["image", "video", "subtitle", "audio"]
+                                }
+                            }
+                        }
+                    },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "expected_draft_revision": { "type": "integer", "minimum": 0 },
+                    "operation_id": { "type": "string" }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_batch_delete_clips(args, ctx)
+    }
+}
+
+struct InstallGoogleFontTool;
+
+impl AgentTool for InstallGoogleFontTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "install_google_font".to_owned(),
+            category: "media".to_owned(),
+            description: "Google Fonts から指定フォントファミリを取得・保存し、字幕レンダラへ即時登録します（saved_paths 配列を返却）。".to_owned(),
+            safety_class: ToolSafetyClass::ExternalSideEffect,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["family"],
+                "properties": {
+                    "family": {
+                        "type": "string",
+                        "description": "導入する Google Fonts ファミリ名（例: \"Noto Sans JP\", \"Shippori Mincho\"）。"
+                    }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, _ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        let family = args["family"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "install_google_font: non-empty string `family` is required".to_owned()
+            })?;
+        if family.len() > 120 || family.chars().any(char::is_control) {
+            return Err("install_google_font: invalid `family` name".to_owned());
+        }
+        let downloaded =
+            crate::media::subtitle_renderer::install_google_font_for_subtitles(family)?;
+        let saved_paths: Vec<String> = downloaded
+            .saved_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        Ok(json!({
+            "family": downloaded.family,
+            "saved_paths": saved_paths,
+            "status": "installed",
+        }))
     }
 }
 

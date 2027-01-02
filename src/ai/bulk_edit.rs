@@ -1099,6 +1099,187 @@ pub fn execute_batch_update_clips(
     }))
 }
 
+/// 既存 `bulk_edit` 共通 `filter` 構造で対象クリップを安全に一括削除する（`batch_delete_clips`）。
+///
+/// 全削除事故を防ぐため、肯定的な絞り込み条件（`clip_ids` / `layer_ids` / `layer_names` /
+/// `include_name_prefixes` / `time_range_frames` / `kinds`）を 1 つ以上必須とし、
+/// 空フィルタおよび `exclude_name_prefixes` 単体指定はエラーで拒否する。
+/// ロック済みレイヤーおよび `ManualEditProtection`・ホスト側ロック保護対象は削除せずスキップ報告する。
+///
+/// # Errors
+///
+/// フィルタ未指定・肯定条件なし・不正な `kinds`・コマンド適用失敗時にエラーを返す。
+#[allow(clippy::too_many_lines)]
+pub fn execute_batch_delete_clips(
+    args: &Value,
+    ctx: &mut ToolExecutionContext<'_>,
+) -> Result<Value, String> {
+    let Some(f) = args.get("filter").and_then(Value::as_object) else {
+        return Err(
+            "batch_delete_clips: `filter` object with at least one positive selector is required"
+                .to_owned(),
+        );
+    };
+    let filter_val = Value::Object(f.clone());
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+
+    let clip_ids = parse_string_list(filter_val.get("clip_ids"), "filter.clip_ids")?;
+    let layer_ids = parse_string_list(filter_val.get("layer_ids"), "filter.layer_ids")?;
+    let layer_names = parse_string_list(filter_val.get("layer_names"), "filter.layer_names")?;
+    let inc_prefixes = parse_string_list(
+        filter_val.get("include_name_prefixes"),
+        "filter.include_name_prefixes",
+    )?;
+    let exc_prefixes = parse_string_list(
+        filter_val.get("exclude_name_prefixes"),
+        "filter.exclude_name_prefixes",
+    )?;
+    let time_range =
+        parse_time_range_filter(filter_val.get("time_range_frames"), "batch_delete_clips")?;
+    let kinds = parse_string_list(filter_val.get("kinds"), "filter.kinds")?;
+    if let Some(ref kind_list) = kinds {
+        for raw_kind in kind_list {
+            let norm = raw_kind.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "image" | "video" | "subtitle" | "audio") {
+                return Err(format!(
+                    "batch_delete_clips: unsupported kind `{raw_kind}` in `filter.kinds`"
+                ));
+            }
+        }
+    }
+
+    // 肯定的な絞り込み条件が 1 つも無い場合（exclude_name_prefixes 単体指定含む）は全削除防止のため拒否
+    let has_positive_selector = clip_ids.as_ref().is_some_and(|v| !v.is_empty())
+        || layer_ids.as_ref().is_some_and(|v| !v.is_empty())
+        || layer_names.as_ref().is_some_and(|v| !v.is_empty())
+        || inc_prefixes.as_ref().is_some_and(|v| !v.is_empty())
+        || time_range.is_some()
+        || kinds.as_ref().is_some_and(|v| !v.is_empty());
+    if !has_positive_selector {
+        return Err(
+            "batch_delete_clips: at least one positive filter selector (clip_ids, layer_ids, layer_names, include_name_prefixes, time_range_frames, or kinds) is required; empty filter or exclude_name_prefixes-only is rejected"
+                .to_owned(),
+        );
+    }
+
+    // ホスト側ロック台帳に紐づく保護対象クリップ ID 集合を事前構築
+    let mut host_protected_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for (scene_id, mapped_clips) in ctx.sandbox.scene_clip_map() {
+        let scene_locked = ctx.sandbox.locked_scene_subtitles().contains_key(scene_id)
+            || ctx.sandbox.locked_scene_assets().contains_key(scene_id);
+        if scene_locked {
+            for cid in mapped_clips {
+                host_protected_ids.insert(cid.clone());
+            }
+        }
+    }
+
+    let doc = ctx.sandbox.draft_document().clone();
+    let mut commands = Vec::new();
+    let mut deleted_clip_ids = Vec::new();
+    let mut skipped_protected_ids = Vec::new();
+    let mut skipped_locked_ids = Vec::new();
+
+    for layer in &doc.layers {
+        let layer_id_str = layer.id.to_string();
+        if layer_ids
+            .as_ref()
+            .is_some_and(|list| !list.iter().any(|id| id == &layer_id_str))
+        {
+            continue;
+        }
+        if layer_names
+            .as_ref()
+            .is_some_and(|list| !list.iter().any(|n| n.eq_ignore_ascii_case(&layer.name)))
+        {
+            continue;
+        }
+
+        for clip in &layer.clips {
+            let clip_id_str = clip.id.to_string();
+            if clip_ids
+                .as_ref()
+                .is_some_and(|list| !list.iter().any(|id| id == &clip_id_str))
+            {
+                continue;
+            }
+            let clip_kind_str = match clip.kind {
+                ClipKind::Image { .. } => "image",
+                ClipKind::Video { .. } => "video",
+                ClipKind::Audio { .. } => "audio",
+                ClipKind::Subtitle(_) => "subtitle",
+            };
+            if kinds.as_ref().is_some_and(|list| {
+                !list
+                    .iter()
+                    .any(|k| k.trim().eq_ignore_ascii_case(clip_kind_str))
+            }) {
+                continue;
+            }
+            if inc_prefixes
+                .as_ref()
+                .is_some_and(|list| !list.iter().any(|p| clip.name.starts_with(p)))
+            {
+                continue;
+            }
+            if exc_prefixes
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|p| clip.name.starts_with(p)))
+            {
+                continue;
+            }
+            if let Some(tr) = time_range {
+                let start = clip.timeline_start.get();
+                let end = start.saturating_add(clip.duration.get());
+                if !tr.overlaps(start, end) {
+                    continue;
+                }
+            }
+
+            if layer.locked {
+                skipped_locked_ids.push(clip_id_str);
+                continue;
+            }
+            let is_brief_protected = ctx.confirmed_brief.is_some_and(|brief| {
+                let by_id = brief
+                    .manual_protection
+                    .protected_clip_ids
+                    .iter()
+                    .any(|id| id == &clip_id_str);
+                let by_text = matches!(&clip.kind, ClipKind::Subtitle(sub) if brief
+                    .manual_protection
+                    .protected_subtitle_texts
+                    .iter()
+                    .any(|t| t.trim() == sub.text.trim()));
+                by_id || by_text
+            });
+            if is_brief_protected || host_protected_ids.contains(&clip_id_str) {
+                skipped_protected_ids.push(clip_id_str);
+                continue;
+            }
+
+            commands.push(EditCommand::RemoveClip {
+                clip_id: ClipRef::Id(clip.id.clone()),
+            });
+            deleted_clip_ids.push(clip_id_str);
+        }
+    }
+
+    if !dry_run && !commands.is_empty() {
+        ctx.sandbox
+            .apply_command_atomic(EditCommand::Batch { commands })?;
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "deleted_count": deleted_clip_ids.len(),
+        "deleted_clip_ids": deleted_clip_ids,
+        "skipped_protected_ids": skipped_protected_ids,
+        "skipped_locked_ids": skipped_locked_ids,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,6 +1565,108 @@ mod tests {
             visual.rotation_deg,
             AnimatedParameter::Constant { value: -120.0 }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_delete_clips_enforces_positive_filter_dry_run_and_protections() -> Result<(), String> {
+        let mut doc = build_40_subtitles_doc()?;
+        let mut locked_layer = Layer::new(
+            LayerId::new("l_locked").map_err(|e| e.to_string())?,
+            "Locked Subs",
+        );
+        locked_layer.locked = true;
+        locked_layer.clips.push(Clip {
+            id: ClipId::new("c_locked_0").map_err(|e| e.to_string())?,
+            name: "Sub #locked".to_owned(),
+            timeline_start: FrameIndex::new(0),
+            duration: FrameCount::new(90).map_err(|e| e.to_string())?,
+            effect_offset_frames: 0,
+            effect_duration_frames: None,
+            midpoints: Vec::new(),
+            kind: ClipKind::Subtitle(SubtitleProperties::new("ロック済み字幕")),
+        });
+        doc.layers.push(locked_layer);
+
+        let scope = AllowedFolderScope::from_folders(Vec::<std::path::PathBuf>::new());
+        let mut sandbox = DraftSandbox::new(doc);
+        let settings = AgentRuntimeSettings::default();
+        let brief = crate::ai::creative_brief::CreativeBrief {
+            manual_protection: crate::ai::creative_brief::ManualEditProtection {
+                protected_clip_ids: vec!["c_sub_2".to_owned()],
+                ..crate::ai::creative_brief::ManualEditProtection::default()
+            },
+            ..crate::ai::creative_brief::CreativeBrief::default()
+        };
+        let mut last_call = None;
+        let mut progress = |_: &str| {};
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: Some(&brief),
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_call,
+            cancelled: None,
+            on_progress: &mut progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+
+        // 1) 空フィルタおよび exclude_name_prefixes 単体指定は全削除防止のため拒否
+        assert!(execute_batch_delete_clips(&json!({}), &mut ctx).is_err());
+        assert!(execute_batch_delete_clips(&json!({ "filter": {} }), &mut ctx).is_err());
+        assert!(
+            execute_batch_delete_clips(
+                &json!({ "filter": { "exclude_name_prefixes": ["Year "] } }),
+                &mut ctx
+            )
+            .is_err()
+        );
+
+        // 2) dry_run: true では DraftSandbox が無変更のままで削除予定とスキップを返す
+        let dry = execute_batch_delete_clips(
+            &json!({
+                "filter": {
+                    "kinds": ["subtitle"],
+                    "exclude_name_prefixes": ["Year "],
+                    "time_range_frames": { "start": 0, "end": 450 }
+                },
+                "dry_run": true
+            }),
+            &mut ctx,
+        )?;
+        assert_eq!(dry["dry_run"], true);
+        // 0..450 に含まれる Sub は c_sub_2 (protected), c_sub_3, c_sub_4 + c_locked_0 (locked)
+        assert_eq!(dry["deleted_count"], 2);
+        assert_eq!(dry["skipped_protected_ids"], json!(["c_sub_2"]));
+        assert_eq!(dry["skipped_locked_ids"], json!(["c_locked_0"]));
+        assert_eq!(ctx.sandbox.draft_document().layers[0].clips.len(), 40);
+
+        // 3) 実実行で対象 2 件のみ削除され、Year・保護・ロック済みクリップは残る
+        let applied = execute_batch_delete_clips(
+            &json!({
+                "filter": {
+                    "kinds": ["subtitle"],
+                    "exclude_name_prefixes": ["Year "],
+                    "time_range_frames": { "start": 0, "end": 450 }
+                },
+                "dry_run": false
+            }),
+            &mut ctx,
+        )?;
+        assert_eq!(applied["deleted_count"], 2);
+        assert_eq!(ctx.sandbox.draft_document().layers[0].clips.len(), 38);
+        assert!(
+            ctx.sandbox.draft_document().layers[0]
+                .clips
+                .iter()
+                .any(|c| c.id.as_str() == "c_sub_2")
+        );
+        assert_eq!(ctx.sandbox.draft_document().layers[1].clips.len(), 1);
         Ok(())
     }
 }
