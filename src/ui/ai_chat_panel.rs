@@ -294,6 +294,55 @@ fn extract_readable_cancelled_preview(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// 提案適用前の事前検証で検出された構造化エラー種別。
+///
+/// タイムライン構造エラーおよび確定要件（`CreativeBrief`）違反は強制適用不可とし、
+/// 必須品質ゲート違反のみユーザー確認のうえ強制適用（1-click Undo 可）を許可する。
+#[derive(Debug, Clone)]
+pub enum PlanValidationError {
+    /// `CommandDispatcher::dispatch` 失敗（タイムライン構造エラー・強制適用不可）。
+    DispatchFailed(String),
+    /// `CreativeBrief` 必須要件違反（禁止素材・手動編集保護破損等・強制適用不可）。
+    BriefViolation(String),
+    /// 必須品質ゲート違反（警告確認のうえ強制適用可能）。
+    QualityGateViolation {
+        /// 人間向けの要約エラー文。
+        summary: String,
+        /// 検出された新規必須品質違反一覧。
+        issues: Vec<crate::ai::quality_review::QualityIssue>,
+    },
+}
+
+impl PlanValidationError {
+    /// 表示用の詳細メッセージを返す。
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::DispatchFailed(msg)
+            | Self::BriefViolation(msg)
+            | Self::QualityGateViolation { summary: msg, .. } => msg,
+        }
+    }
+}
+
+/// 改行を含む詳細メッセージから下部ステータスバー向けの簡潔な 1 行要約を生成する。
+fn summarize_single_line(msg: &str) -> String {
+    let first_line = msg
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("エラーが発生しました");
+    let mut out = String::new();
+    for (idx, ch) in first_line.chars().enumerate() {
+        if idx >= 110 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// ドライラン済み・ユーザー承認待ちの編集差分提案。
 #[derive(Debug, Clone)]
 pub struct PendingAiProposal {
@@ -303,6 +352,27 @@ pub struct PendingAiProposal {
     pub model: String,
     /// ドライラン検証を通過した適用待ち計画。
     pub plan: AiEditPlan,
+    /// 必須品質ゲートで検出された警告一覧（空なら通常承認待ち）。
+    pub quality_gate_warnings: Vec<crate::ai::quality_review::QualityIssue>,
+    /// 品質ゲート警告の詳細要約文。
+    pub quality_gate_summary: Option<String>,
+    /// ユーザー確認のうえ強制適用を許可するか（`QualityGateViolation` のみ `true`）。
+    pub allow_force_apply: bool,
+}
+
+impl PendingAiProposal {
+    /// 通常の承認待ち提案を生成する。
+    #[must_use]
+    pub const fn new(prompt: String, model: String, plan: AiEditPlan) -> Self {
+        Self {
+            prompt,
+            model,
+            plan,
+            quality_gate_warnings: Vec::new(),
+            quality_gate_summary: None,
+            allow_force_apply: false,
+        }
+    }
 }
 
 /// チャット履歴の次回描画時スクロール追従要求。
@@ -2745,17 +2815,19 @@ impl AppController {
             "\n\n※ 取り込み済みフォルダの添付を解除しました（編集・監査はプロジェクト内素材から継続可能）",
         );
         if plan.is_no_op() {
-            if let Err(msg) = self.validate_ai_plan_before_apply(&plan) {
+            if let Err(err) = self.validate_ai_plan_before_apply(&plan) {
+                let msg = err.message().to_owned();
+                let short = summarize_single_line(&msg);
                 self.ai_chat.pending_proposal = None;
                 self.ai_chat.last_error = Some(msg.clone());
                 self.ai_chat.push_turn_with_activity(
                     AiRole::Assistant,
-                    msg.clone(),
+                    msg,
                     Some(AiTurnBadge::Error),
                     activity,
                 );
-                self.ai_chat.status_banner.clone_from(&msg);
-                self.ai_chat.execution_state = AiExecutionState::Failed { summary: msg };
+                self.ai_chat.status_banner.clone_from(&short);
+                self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
                 return;
             }
             self.ai_chat.pending_proposal = None;
@@ -2776,13 +2848,19 @@ impl AppController {
                 changed_timeline: false,
             };
         } else if self.ai_chat.approval_mode == AiApprovalMode::Autopilot {
-            self.ai_chat.pending_proposal = None;
+            let prompt = self.ai_chat.agent_active_prompt.clone();
+            let model = self.ai_chat.agent_active_model_label.clone();
             let mut body = summary_markdown;
             if let Some(note) = folder_clear_note {
                 body.push_str(note);
             }
-            let _ =
-                self.apply_ai_plan_with_summary_and_activity(&plan, true, Some(&body), activity);
+            let _ = self.apply_ai_plan_with_summary_and_activity(
+                &plan,
+                true,
+                Some(&body),
+                activity,
+                Some((prompt, model)),
+            );
         } else {
             let mut body = summary_markdown;
             if let Some(note) = folder_clear_note {
@@ -2799,11 +2877,11 @@ impl AppController {
                 Some(AiTurnBadge::ProposalReady),
                 activity,
             );
-            self.ai_chat.pending_proposal = Some(PendingAiProposal {
-                prompt: self.ai_chat.agent_active_prompt.clone(),
-                model: self.ai_chat.agent_active_model_label.clone(),
+            self.ai_chat.pending_proposal = Some(PendingAiProposal::new(
+                self.ai_chat.agent_active_prompt.clone(),
+                self.ai_chat.agent_active_model_label.clone(),
                 plan,
-            });
+            ));
             let proposal_summary = tr("ai.status_completed_proposal");
             self.ai_chat.status_banner.clone_from(&proposal_summary);
             self.ai_chat.execution_state = AiExecutionState::ProposalReady {
@@ -2814,16 +2892,112 @@ impl AppController {
 
     /// 承認待ちの編集提案をタイムラインへ 1 ステップ（単一 Undo 単位）で適用する。
     ///
+    /// 必須品質ゲート違反（`QualityGateViolation`）時は提案を破棄せず `pending_proposal` に
+    /// 警告詳細を保持したまま保留へ切り替え、ユーザーによる強制適用または再修正指示を可能にする。
+    ///
     /// # Errors
     ///
-    /// 承認待ち提案が存在しない、または現在ドキュメント上で整合しない場合。
+    /// 承認待ち提案が存在しない、または事前検証（構造エラー・確定要件・品質ゲート）に失敗した場合。
     pub fn approve_pending_ai_proposal(&mut self) -> Result<(), String> {
-        let proposal = self
+        let plan = self
+            .ai_chat
+            .pending_proposal
+            .as_ref()
+            .map(|p| p.plan.clone())
+            .ok_or_else(|| "承認待ちの AI 提案はありません".to_owned())?;
+
+        match self.validate_ai_plan_before_apply(&plan) {
+            Ok(()) => {
+                let proposal = self
+                    .ai_chat
+                    .pending_proposal
+                    .take()
+                    .ok_or_else(|| "承認待ちの AI 提案はありません".to_owned())?;
+                self.dispatch_validated_ai_plan(&proposal.plan, false, None, None)
+            }
+            Err(PlanValidationError::QualityGateViolation { summary, issues }) => {
+                let short = summarize_single_line(&summary);
+                if let Some(proposal) = self.ai_chat.pending_proposal.as_mut() {
+                    proposal.quality_gate_warnings = issues;
+                    proposal.quality_gate_summary = Some(summary.clone());
+                    proposal.allow_force_apply = true;
+                }
+                self.ai_chat.last_error = None;
+                self.ai_chat.status_banner.clone_from(&short);
+                self.ai_chat.execution_state = AiExecutionState::ProposalReady { summary: short };
+                Err(summary)
+            }
+            Err(
+                err @ (PlanValidationError::DispatchFailed(_)
+                | PlanValidationError::BriefViolation(_)),
+            ) => {
+                let msg = err.message().to_owned();
+                let short = summarize_single_line(&msg);
+                if let Some(proposal) = self.ai_chat.pending_proposal.as_mut() {
+                    proposal.allow_force_apply = false;
+                }
+                self.ai_chat.last_error = Some(msg.clone());
+                self.ai_chat.push_turn_with_activity(
+                    AiRole::Assistant,
+                    msg.clone(),
+                    Some(AiTurnBadge::Error),
+                    None,
+                );
+                self.ai_chat.status_banner.clone_from(&short);
+                self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
+                Err(msg)
+            }
+        }
+    }
+
+    /// 必須品質ゲート警告を確認したうえで、保留中の提案を強制適用する（1-click Undo 可）。
+    ///
+    /// タイムライン構造エラーおよび `CreativeBrief` 必須要件違反は引き続きブロックし、
+    /// 品質ゲート違反のみユーザー明示確認でバイパスする。
+    ///
+    /// # Errors
+    ///
+    /// 強制適用可能な保留提案が存在しない、または構造エラー／確定要件違反がある場合。
+    pub fn force_approve_pending_ai_proposal(&mut self) -> Result<(), String> {
+        let Some(proposal) = self.ai_chat.pending_proposal.as_ref() else {
+            return Err("承認待ちの AI 提案はありません".to_owned());
+        };
+        if !proposal.allow_force_apply {
+            return Err(
+                "この提案は構造エラーまたは確定要件違反のため強制適用できません".to_owned(),
+            );
+        }
+        let plan = proposal.plan.clone();
+        // 強制適用時でも構造エラーと CreativeBrief 必須要件違反だけは必ずブロックする
+        if let Err(err) = self.validate_ai_plan_structure_and_brief(&plan) {
+            let msg = err.message().to_owned();
+            let short = summarize_single_line(&msg);
+            if let Some(p) = self.ai_chat.pending_proposal.as_mut() {
+                p.allow_force_apply = false;
+            }
+            self.ai_chat.last_error = Some(msg.clone());
+            self.ai_chat.push_turn_with_activity(
+                AiRole::Assistant,
+                msg.clone(),
+                Some(AiTurnBadge::Error),
+                None,
+            );
+            self.ai_chat.status_banner.clone_from(&short);
+            self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
+            return Err(msg);
+        }
+        let taken = self
             .ai_chat
             .pending_proposal
             .take()
             .ok_or_else(|| "承認待ちの AI 提案はありません".to_owned())?;
-        self.apply_ai_plan_with_summary_and_activity(&proposal.plan, false, None, None)
+        self.ai_chat.last_error = None;
+        self.dispatch_validated_ai_plan(
+            &taken.plan,
+            false,
+            Some("⚠ 品質ゲート警告を確認のうえ強制適用しました（1-click Undo で元に戻せます）。"),
+            None,
+        )
     }
 
     /// ホストが正本として管理する確定制作要件（`CreativeBrief`）を更新し、セッションと稼働中エージェントへ同期する。
@@ -2838,7 +3012,10 @@ impl AppController {
         self.ai_chat.persist_session();
     }
 
-    fn validate_ai_plan_before_apply(&self, plan: &AiEditPlan) -> Result<(), String> {
+    fn validate_ai_plan_structure_and_brief(
+        &self,
+        plan: &AiEditPlan,
+    ) -> Result<(ProjectDocument, bool), PlanValidationError> {
         let is_empty_batch = matches!(
             &plan.command,
             crate::timeline::command::EditCommand::Batch { commands } if commands.is_empty()
@@ -2847,7 +3024,11 @@ impl AppController {
         if !is_empty_batch {
             let mut disp = crate::timeline::dispatcher::CommandDispatcher::new();
             disp.dispatch(&mut preview_doc, &plan.command)
-                .map_err(|err| format!("提案の事前検証に失敗しました: {err}"))?;
+                .map_err(|err| {
+                    PlanValidationError::DispatchFailed(format!(
+                        "提案の事前検証に失敗しました: {err}"
+                    ))
+                })?;
         }
         if let Some(ref brief) = self.ai_chat.confirmed_brief {
             let report = crate::ai::creative_brief::verify_document_against_brief(
@@ -2856,9 +3037,16 @@ impl AppController {
                 brief,
             );
             if !report.passed_required {
-                return Err(report.failure_summary());
+                return Err(PlanValidationError::BriefViolation(
+                    report.failure_summary(),
+                ));
             }
         }
+        Ok((preview_doc, is_empty_batch))
+    }
+
+    fn validate_ai_plan_before_apply(&self, plan: &AiEditPlan) -> Result<(), PlanValidationError> {
+        let (preview_doc, is_empty_batch) = self.validate_ai_plan_structure_and_brief(plan)?;
         if !is_empty_batch {
             let new_quality_issues = crate::ai::quality_review::find_new_required_quality_issues(
                 &self.document,
@@ -2866,11 +3054,13 @@ impl AppController {
                 self.ai_chat.confirmed_brief.as_ref(),
             );
             if !new_quality_issues.is_empty() {
-                return Err(
-                    crate::ai::quality_review::format_required_quality_gate_error(
-                        &new_quality_issues,
-                    ),
+                let summary = crate::ai::quality_review::format_required_quality_gate_error(
+                    &new_quality_issues,
                 );
+                return Err(PlanValidationError::QualityGateViolation {
+                    summary,
+                    issues: new_quality_issues,
+                });
             }
         }
         Ok(())
@@ -2882,24 +3072,76 @@ impl AppController {
         is_autopilot: bool,
         reply_note: Option<&str>,
         activity: Option<AiTurnActivitySummary>,
+        fallback_meta: Option<(String, String)>,
     ) -> Result<(), String> {
         // Manual 承認・Autopilot の両経路で適用直前に確定要件と必須品質ゲートを再検証する
-        if let Err(msg) = self.validate_ai_plan_before_apply(plan) {
-            self.ai_chat.last_error = Some(msg.clone());
-            self.ai_chat.push_turn_with_activity(
-                AiRole::Assistant,
-                msg.clone(),
-                Some(AiTurnBadge::Error),
-                activity,
-            );
-            self.ai_chat.status_banner.clone_from(&msg);
-            self.ai_chat.execution_state = AiExecutionState::Failed {
-                summary: msg.clone(),
-            };
-            return Err(msg);
+        match self.validate_ai_plan_before_apply(plan) {
+            Ok(()) => {
+                self.ai_chat.pending_proposal = None;
+                self.dispatch_validated_ai_plan(plan, is_autopilot, reply_note, activity)
+            }
+            Err(PlanValidationError::QualityGateViolation { summary, issues }) => {
+                let short = summarize_single_line(&summary);
+                let (prompt, model) = fallback_meta.unwrap_or_else(|| {
+                    (
+                        self.ai_chat.agent_active_prompt.clone(),
+                        self.ai_chat.agent_active_model_label.clone(),
+                    )
+                });
+                let mut retained = PendingAiProposal::new(prompt, model, plan.clone());
+                retained.quality_gate_warnings = issues;
+                retained.quality_gate_summary = Some(summary.clone());
+                retained.allow_force_apply = true;
+                self.ai_chat.pending_proposal = Some(retained);
+                self.ai_chat.last_error = None;
+                let note_prefix = reply_note
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|n| format!("{n}\n\n"))
+                    .unwrap_or_default();
+                self.ai_chat.push_turn_with_activity(
+                    AiRole::Assistant,
+                    format!(
+                        "{note_prefix}⚠ 品質ゲート警告のため自動適用を保留しました。下のカードから「警告を確認して強制適用」または修正指示を行えます。"
+                    ),
+                    Some(AiTurnBadge::ProposalReady),
+                    activity,
+                );
+                self.ai_chat.status_banner.clone_from(&short);
+                self.ai_chat.execution_state = AiExecutionState::ProposalReady { summary: short };
+                Err(summary)
+            }
+            Err(
+                err @ (PlanValidationError::DispatchFailed(_)
+                | PlanValidationError::BriefViolation(_)),
+            ) => {
+                let msg = err.message().to_owned();
+                let short = summarize_single_line(&msg);
+                self.ai_chat.pending_proposal = None;
+                self.ai_chat.last_error = Some(msg.clone());
+                self.ai_chat.push_turn_with_activity(
+                    AiRole::Assistant,
+                    msg.clone(),
+                    Some(AiTurnBadge::Error),
+                    activity,
+                );
+                self.ai_chat.status_banner.clone_from(&short);
+                self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
+                Err(msg)
+            }
         }
+    }
+
+    fn dispatch_validated_ai_plan(
+        &mut self,
+        plan: &AiEditPlan,
+        is_autopilot: bool,
+        reply_note: Option<&str>,
+        activity: Option<AiTurnActivitySummary>,
+    ) -> Result<(), String> {
         if let Err(err) = self.dispatch_command(&plan.command) {
             let msg = format!("提案の適用に失敗しました: {err}");
+            let short = summarize_single_line(&msg);
             self.ai_chat.last_error = Some(msg.clone());
             self.ai_chat.push_turn_with_activity(
                 AiRole::Assistant,
@@ -2907,10 +3149,8 @@ impl AppController {
                 Some(AiTurnBadge::Error),
                 activity,
             );
-            self.ai_chat.status_banner.clone_from(&msg);
-            self.ai_chat.execution_state = AiExecutionState::Failed {
-                summary: msg.clone(),
-            };
+            self.ai_chat.status_banner.clone_from(&short);
+            self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
             return Err(msg);
         }
         self.inspector.invalidate_sync();
@@ -2989,16 +3229,18 @@ impl AppController {
             .finalize_summary(self.ai_chat.elapsed_for_finalize(), false);
         match dry_run_validate(&self.document, raw_text) {
             Ok(plan) if plan.is_no_op() => {
-                if let Err(msg) = self.validate_ai_plan_before_apply(&plan) {
+                if let Err(err) = self.validate_ai_plan_before_apply(&plan) {
+                    let msg = err.message().to_owned();
+                    let short = summarize_single_line(&msg);
                     self.ai_chat.last_error = Some(msg.clone());
                     self.ai_chat.push_turn_with_activity(
                         AiRole::Assistant,
-                        msg.clone(),
+                        msg,
                         Some(AiTurnBadge::Error),
                         activity,
                     );
-                    self.ai_chat.status_banner.clone_from(&msg);
-                    self.ai_chat.execution_state = AiExecutionState::Failed { summary: msg };
+                    self.ai_chat.status_banner.clone_from(&short);
+                    self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
                     return Ok(());
                 }
                 let note = plan
@@ -3029,12 +3271,12 @@ impl AppController {
             Ok(plan) => {
                 self.ai_chat.last_error = None;
                 if self.ai_chat.approval_mode == AiApprovalMode::Autopilot {
-                    self.ai_chat.pending_proposal = None;
                     return self.apply_ai_plan_with_summary_and_activity(
                         &plan,
                         true,
                         plan.reply_note.as_deref(),
                         activity,
+                        Some((prompt.to_owned(), model.to_owned())),
                     );
                 }
                 let summary_body = plan.summary_lines.join("\n");
@@ -3057,11 +3299,11 @@ impl AppController {
                     Some(AiTurnBadge::ProposalReady),
                     activity,
                 );
-                self.ai_chat.pending_proposal = Some(PendingAiProposal {
-                    prompt: prompt.to_owned(),
-                    model: model.to_owned(),
+                self.ai_chat.pending_proposal = Some(PendingAiProposal::new(
+                    prompt.to_owned(),
+                    model.to_owned(),
                     plan,
-                });
+                ));
                 let proposal_summary = tr("ai.status_completed_proposal");
                 self.ai_chat.status_banner.clone_from(&proposal_summary);
                 self.ai_chat.execution_state = AiExecutionState::ProposalReady {
@@ -3071,6 +3313,7 @@ impl AppController {
             }
             Err(err) => {
                 let msg = format!("コマンド検証エラー（タイムラインは無変更）: {err}");
+                let short = summarize_single_line(&msg);
                 self.ai_chat.last_error = Some(msg.clone());
                 self.ai_chat.push_turn_with_activity(
                     AiRole::Assistant,
@@ -3078,10 +3321,8 @@ impl AppController {
                     Some(AiTurnBadge::Error),
                     activity,
                 );
-                self.ai_chat.status_banner.clone_from(&msg);
-                self.ai_chat.execution_state = AiExecutionState::Failed {
-                    summary: msg.clone(),
-                };
+                self.ai_chat.status_banner.clone_from(&short);
+                self.ai_chat.execution_state = AiExecutionState::Failed { summary: short };
                 Err(msg)
             }
         }
@@ -3450,8 +3691,19 @@ fn render_chat_body(
                 })),
         );
     }
+    // 直近のチャット履歴に同一エラー詳細が既に表示済み、または警告付き提案カードで表示中なら重複エラーカードを抑止
     if let Some(err) = &chat.last_error {
-        thread = thread.child(render_error_card(err, &theme));
+        let already_in_last_turn = chat.turns.last().is_some_and(|t| {
+            t.status_badge == Some(AiTurnBadge::Error) && t.text.trim() == err.trim()
+        });
+        let shown_in_proposal = chat
+            .pending_proposal
+            .as_ref()
+            .and_then(|p| p.quality_gate_summary.as_deref())
+            .is_some_and(|s| s.trim() == err.trim());
+        if !already_in_last_turn && !shown_in_proposal {
+            thread = thread.child(render_error_card(err, &theme));
+        }
     }
 
     div()
@@ -3761,17 +4013,36 @@ fn render_diff_card(
         .map(|l| format!("- {}", escape_plain_text_for_markdown(l)))
         .collect::<Vec<_>>()
         .join("\n");
+    let is_warning_retained = proposal.allow_force_apply && proposal.quality_gate_summary.is_some();
+    let border_color = if is_warning_retained {
+        gpui_kit::rgba(0xf59e_0bff).into()
+    } else {
+        theme.border
+    };
+    let header_title = if is_warning_retained {
+        format!("⚠ 品質ゲート警告付き提案 ({})", proposal.model)
+    } else {
+        format!("適用差分カード ({})", proposal.model)
+    };
     let mut card = v_flex()
         .p_2()
         .gap_1()
         .border_1()
-        .border_color(theme.border)
+        .border_color(border_color)
         .rounded_md()
-        .child(
+        .child(div().text_color(theme.foreground).child(header_title));
+    if let Some(warn_summary) = &proposal.quality_gate_summary {
+        let md: SharedString = escape_plain_text_for_markdown(warn_summary).into();
+        card = card.child(
             div()
-                .text_color(theme.foreground)
-                .child(format!("適用差分カード ({})", proposal.model)),
+                .w_full()
+                .min_w(px(0.))
+                .p_1p5()
+                .rounded_sm()
+                .bg(theme.secondary)
+                .child(TextView::markdown("ai-diff-warning-md", md).selectable(true)),
         );
+    }
     if !summary_lines.is_empty() {
         card = card.child(
             div().w_full().min_w(px(0.)).child(
@@ -3780,34 +4051,69 @@ fn render_diff_card(
             ),
         );
     }
-    card.child(
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new("ai-apply-plan")
-                    .primary()
-                    .small()
-                    .label(tr("ai.approve"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Err(err) = this.controller.approve_pending_ai_proposal() {
-                            this.controller.ai_chat.last_error = Some(err);
-                        }
-                        this.sync_widgets_from_controller(cx);
-                        window.focus(&this.workspace_focus, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("ai-discard-plan")
-                    .ghost()
-                    .small()
-                    .label(tr("ai.discard"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.controller.discard_pending_ai_proposal();
-                        window.focus(&this.workspace_focus, cx);
-                        cx.notify();
-                    })),
-            ),
+    card.child(render_diff_card_actions(is_warning_retained, cx))
+}
+
+fn render_diff_card_actions(
+    is_warning_retained: bool,
+    cx: &mut Context<SeaEditorWindow>,
+) -> impl IntoElement {
+    let primary_btn = if is_warning_retained {
+        Button::new("ai-force-apply-plan")
+            .primary()
+            .small()
+            .label("警告を確認して強制適用")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let _ = this.controller.force_approve_pending_ai_proposal();
+                this.sync_widgets_from_controller(cx);
+                window.focus(&this.workspace_focus, cx);
+                cx.notify();
+            }))
+    } else {
+        Button::new("ai-apply-plan")
+            .primary()
+            .small()
+            .label(tr("ai.approve"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let _ = this.controller.approve_pending_ai_proposal();
+                this.sync_widgets_from_controller(cx);
+                window.focus(&this.workspace_focus, cx);
+                cx.notify();
+            }))
+    };
+    let mut actions = h_flex().gap_2().flex_wrap().child(primary_btn);
+    if is_warning_retained {
+        actions = actions.child(
+            Button::new("ai-revise-warning-plan")
+                .ghost()
+                .small()
+                .label("修正を続けて指示")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.ai_chat_input.update(cx, |state, cx| {
+                        state.set_value(
+                            "品質ゲート警告（字幕のはみ出し・重なり）を解消して再提案してください",
+                            window,
+                            cx,
+                        );
+                    });
+                    window.focus(
+                        &gpui_kit::Focusable::focus_handle(&this.ai_chat_input, cx),
+                        cx,
+                    );
+                    cx.notify();
+                })),
+        );
+    }
+    actions.child(
+        Button::new("ai-discard-plan")
+            .ghost()
+            .small()
+            .label(tr("ai.discard"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.controller.discard_pending_ai_proposal();
+                window.focus(&this.workspace_focus, cx);
+                cx.notify();
+            })),
     )
 }
 
@@ -5583,12 +5889,139 @@ mod tests {
             duration_priority: crate::ai::creative_brief::ConstraintPriority::Required,
             ..crate::ai::creative_brief::CreativeBrief::default()
         });
-        controller.ai_chat.pending_proposal = Some(super::PendingAiProposal {
-            prompt: "レイヤー追加".to_owned(),
-            model: "mock".to_owned(),
+        controller.ai_chat.pending_proposal = Some(super::PendingAiProposal::new(
+            "レイヤー追加".to_owned(),
+            "mock".to_owned(),
             plan,
-        });
+        ));
         let res = controller.approve_pending_ai_proposal();
         assert!(res.is_err());
+        // BriefViolation は強制適用不可であること
+        assert!(
+            controller
+                .ai_chat
+                .pending_proposal
+                .as_ref()
+                .is_none_or(|p| !p.allow_force_apply)
+        );
+        assert!(controller.force_approve_pending_ai_proposal().is_err());
+    }
+
+    #[test]
+    fn quality_gate_violation_retains_proposal_for_force_apply_and_undo_in_manual_and_autopilot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::ids::{ClipId, ClipRef, LayerId, LayerRef};
+        use crate::core::time::{FrameCount, FrameIndex};
+        use crate::media::visual_properties::{SubtitleProperties, VisualProperties};
+        use crate::timeline::command::{EditCommand, NewClipKind, NewClipSpec};
+
+        // 画面完全外へはみ出す字幕（Required QualityGateViolation）を生成する提案
+        let mut out_sub = SubtitleProperties::new("画面外テスト字幕");
+        out_sub.visual = VisualProperties {
+            y: crate::core::animation::AnimatedParameter::constant(999.0),
+            ..VisualProperties::default()
+        };
+        let add_layer_and_sub = EditCommand::Batch {
+            commands: vec![
+                EditCommand::AddLayer {
+                    temp_id: None,
+                    id: Some(LayerId::new("l_qgate")?),
+                    name: "Subtitles".to_owned(),
+                    insert_index: None,
+                },
+                EditCommand::AddClip {
+                    temp_id: None,
+                    id: Some(ClipId::new("c_out_sub")?),
+                    layer_id: LayerRef::Id(LayerId::new("l_qgate")?),
+                    clip: Box::new(NewClipSpec {
+                        name: "OutSub".to_owned(),
+                        timeline_start: FrameIndex::new(0),
+                        duration: FrameCount::new(90)?,
+                        effect_offset_frames: 0,
+                        effect_duration_frames: None,
+                        midpoints: Vec::new(),
+                        kind: NewClipKind::Subtitle(out_sub),
+                    }),
+                },
+            ],
+        };
+        let plan = super::AiEditPlan {
+            command: add_layer_and_sub,
+            summary_lines: vec!["画面外字幕を追加".to_owned()],
+            raw_json: "{}".to_owned(),
+            reply_note: None,
+            affected_targets: Vec::new(),
+        };
+
+        // 1) Manual 承認失敗時は pending_proposal を破棄せず警告付きで保持 → 強制適用 → 1-click Undo 可能
+        let mut controller = AppController::new();
+        controller.ai_chat.approval_mode = AiApprovalMode::Manual;
+        controller.ai_chat.pending_proposal = Some(super::PendingAiProposal::new(
+            "字幕追加".to_owned(),
+            "mock".to_owned(),
+            plan.clone(),
+        ));
+        assert!(controller.approve_pending_ai_proposal().is_err());
+        let retained = controller
+            .ai_chat
+            .pending_proposal
+            .as_ref()
+            .ok_or("proposal must be retained on quality gate violation")?;
+        assert!(retained.allow_force_apply);
+        assert!(!retained.quality_gate_warnings.is_empty());
+        assert!(retained.quality_gate_summary.is_some());
+        assert!(controller.ai_chat.last_error.is_none());
+
+        controller.force_approve_pending_ai_proposal()?;
+        assert!(controller.ai_chat.pending_proposal.is_none());
+        assert!(controller.ai_chat.can_one_click_undo);
+        assert_eq!(controller.document.layers.len(), 1);
+        controller.undo_last_ai_plan()?;
+        assert_eq!(controller.document.layers.len(), 0);
+
+        // 2) Autopilot 自動適用失敗時も pending_proposal へフォールバック保存され強制適用可能
+        let mut auto_ctrl = AppController::new();
+        auto_ctrl.ai_chat.approval_mode = AiApprovalMode::Autopilot;
+        auto_ctrl.handle_agent_proposal_event(
+            "字幕追加完了".to_owned(),
+            plan,
+            serde_json::json!({}),
+        );
+        let auto_retained = auto_ctrl
+            .ai_chat
+            .pending_proposal
+            .as_ref()
+            .ok_or("autopilot must fall back to pending_proposal on quality gate violation")?;
+        assert!(auto_retained.allow_force_apply);
+        auto_ctrl.force_approve_pending_ai_proposal()?;
+        assert_eq!(auto_ctrl.document.layers.len(), 1);
+
+        // 3) 構造エラー（DispatchFailed）は強制適用不可であること
+        let bad_plan = super::AiEditPlan {
+            command: EditCommand::RemoveClip {
+                clip_id: ClipRef::Id(ClipId::new("nonexistent_clip")?),
+            },
+            summary_lines: vec!["存在しないクリップ削除".to_owned()],
+            raw_json: "{}".to_owned(),
+            reply_note: None,
+            affected_targets: Vec::new(),
+        };
+        let mut err_ctrl = AppController::new();
+        err_ctrl.ai_chat.approval_mode = AiApprovalMode::Manual;
+        err_ctrl.ai_chat.pending_proposal = Some(super::PendingAiProposal::new(
+            "削除".to_owned(),
+            "mock".to_owned(),
+            bad_plan,
+        ));
+        assert!(err_ctrl.approve_pending_ai_proposal().is_err());
+        assert!(
+            err_ctrl
+                .ai_chat
+                .pending_proposal
+                .as_ref()
+                .is_none_or(|p| !p.allow_force_apply)
+        );
+        assert!(err_ctrl.force_approve_pending_ai_proposal().is_err());
+        Ok(())
     }
 }
