@@ -396,7 +396,7 @@ pub enum AgentHostEvent {
         /// スキップボタン許可フラグ。
         allow_skip: bool,
     },
-    /// `Manual` モード時に外部副作用ツール実行前の承認を要求する通知。
+    /// 外部副作用ツール（またはシェル実行ツール）実行前のユーザー承認を要求する通知。
     ToolApprovalRequired {
         /// 承認結果返送に使うリクエスト ID。
         request_id: String,
@@ -406,6 +406,8 @@ pub enum AgentHostEvent {
         arguments: Value,
         /// ツール説明文。
         description: String,
+        /// `run_shell_command` 用の構造化承認プレビュー（240 文字切り捨て禁止・全文表示用）。
+        shell_preview: Option<crate::ai::shell_tool::ShellApprovalPreview>,
     },
     /// エージェントが構成し、ホストの `dry_run_validate` を通過した編集提案。
     Proposal {
@@ -1488,25 +1490,78 @@ fn handle_call_tool(
         return;
     }
     let safety_and_desc = state.tool_registry.find_descriptor(&tool_name);
-    if let Some(desc) = safety_and_desc
-        && desc.safety_class == ToolSafetyClass::ExternalSideEffect
-        && state.approval_mode == AiApprovalMode::Manual
-    {
-        state.pending_approvals.insert(
-            request_id.clone(),
-            PendingApprovalCall {
-                request_id: request_id.clone(),
-                tool_name: tool_name.clone(),
-                arguments: arguments.clone(),
-            },
-        );
-        let _ = event_tx.send(AgentHostEvent::ToolApprovalRequired {
-            request_id,
-            tool_name,
-            arguments,
-            description: desc.description,
-        });
-        return;
+    if let Some(desc) = safety_and_desc {
+        // `run_shell_command` はツール固有の動的承認ゲートを `AiApprovalMode::Autopilot` より優先して適用する
+        if tool_name == "run_shell_command" {
+            match crate::ai::shell_tool::evaluate_shell_tool_gate(
+                &arguments,
+                &state.folder_scope,
+                state.project_dir.as_deref(),
+                &state.runtime_settings,
+            ) {
+                crate::ai::shell_tool::ShellApprovalDecision::RejectBlocked(reason) => {
+                    let _ = state.send_to_child(&HostToAgentMessage::ToolResult {
+                        request_id: request_id.clone(),
+                        ok: false,
+                        result: None,
+                        error: Some(reason.clone()),
+                        updated_tools: None,
+                    });
+                    let _ = event_tx.send(AgentHostEvent::ToolActivity {
+                        call_id: request_id,
+                        tool_name,
+                        verb: "Blocked".to_owned(),
+                        target: "run_shell_command".to_owned(),
+                        ok: false,
+                        summary: reason,
+                        duration_ms: Some(0),
+                    });
+                    return;
+                }
+                crate::ai::shell_tool::ShellApprovalDecision::RequireApproval(preview) => {
+                    state.pending_approvals.insert(
+                        request_id.clone(),
+                        PendingApprovalCall {
+                            request_id: request_id.clone(),
+                            tool_name: tool_name.clone(),
+                            arguments: arguments.clone(),
+                        },
+                    );
+                    let _ = event_tx.send(AgentHostEvent::ToolApprovalRequired {
+                        request_id,
+                        tool_name,
+                        arguments,
+                        description: desc.description,
+                        shell_preview: Some(preview),
+                    });
+                    return;
+                }
+                crate::ai::shell_tool::ShellApprovalDecision::AutoExecute => {
+                    state.execute_registered_tool(&request_id, &tool_name, &arguments, event_tx);
+                    return;
+                }
+            }
+        }
+        if desc.safety_class == ToolSafetyClass::ExternalSideEffect
+            && state.approval_mode == AiApprovalMode::Manual
+        {
+            state.pending_approvals.insert(
+                request_id.clone(),
+                PendingApprovalCall {
+                    request_id: request_id.clone(),
+                    tool_name: tool_name.clone(),
+                    arguments: arguments.clone(),
+                },
+            );
+            let _ = event_tx.send(AgentHostEvent::ToolApprovalRequired {
+                request_id,
+                tool_name,
+                arguments,
+                description: desc.description,
+                shell_preview: None,
+            });
+            return;
+        }
     }
     state.execute_registered_tool(&request_id, &tool_name, &arguments, event_tx);
 }

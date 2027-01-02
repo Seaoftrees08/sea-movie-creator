@@ -43,6 +43,9 @@ use crate::ai::quality_review::{
     execute_check_draft_quality, execute_render_draft_contact_sheet,
 };
 use crate::ai::reference_style::{AnalyzeReferenceVideoArgs, execute_analyze_reference_video};
+use crate::ai::shell_tool::{
+    execute_list_folder_files, execute_read_text_file, execute_run_shell_command,
+};
 use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
 use crate::ai::style_pack::{
     ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
@@ -505,6 +508,9 @@ impl HostToolRegistry {
         reg.register(Box::new(BatchUpdateClipsTool));
         reg.register(Box::new(BatchDeleteClipsTool));
         reg.register(Box::new(InstallGoogleFontTool));
+        reg.register(Box::new(ListFolderFilesTool));
+        reg.register(Box::new(ReadTextFileTool));
+        reg.register(Box::new(RunShellCommandTool));
         reg.register(Box::new(ApplyDraftEditCommandTool));
         reg.register(Box::new(ResetDraftToLiveTool));
         reg.register(Box::new(ValidateDraftPlanTool));
@@ -2210,6 +2216,86 @@ impl AgentTool for InstallGoogleFontTool {
             "saved_paths": saved_paths,
             "status": "installed",
         }))
+    }
+}
+
+struct ListFolderFilesTool;
+
+impl AgentTool for ListFolderFilesTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "list_folder_files".to_owned(),
+            category: "filesystem".to_owned(),
+            description: "添付・許可フォルダ（AllowedFolderScope）内のファイル・サブディレクトリ一覧をシェルを起動せず安全に取得します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "走査する許可フォルダ内パス（省略時は先頭の許可フォルダ）。" },
+                    "glob": { "type": "string", "description": "ファイル名簡易グロブ（例: \"*.txt\", \"*.md\"）。" },
+                    "max_entries": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_list_folder_files(args, ctx)
+    }
+}
+
+struct ReadTextFileTool;
+
+impl AgentTool for ReadTextFileTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "read_text_file".to_owned(),
+            category: "filesystem".to_owned(),
+            description: "添付・許可フォルダ（AllowedFolderScope）内のテキストファイル（メモ・台本等、最大 64 KiB）を安全に読み取ります。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "読み取る許可フォルダ内のファイルパス。" },
+                    "max_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 65536 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_read_text_file(args, ctx)
+    }
+}
+
+struct RunShellCommandTool;
+
+impl AgentTool for RunShellCommandTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "run_shell_command".to_owned(),
+            category: "system".to_owned(),
+            description: "PowerShell または cmd コマンドを危険度分類・3 段階承認ゲート・環境変数隔離・出力機密マスク付きで実行します（フォルダ内テキスト閲覧には list_folder_files / read_text_file を優先してください）。".to_owned(),
+            safety_class: ToolSafetyClass::ExternalSideEffect,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["command"],
+                "properties": {
+                    "command": { "type": "string", "description": "実行するシェルコマンド文字列。" },
+                    "shell": { "type": "string", "enum": ["powershell", "cmd"], "default": "powershell" },
+                    "working_dir": { "type": "string", "description": "作業ディレクトリ（省略時はプロジェクト／許可フォルダ）。許可外は HighRisk 承認必須。" },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 120, "default": 30 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_run_shell_command(args, ctx)
     }
 }
 

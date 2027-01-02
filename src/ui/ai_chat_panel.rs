@@ -387,7 +387,7 @@ pub enum ChatScrollRequest {
     ForceBottom,
 }
 
-/// `Manual` 承認モード時に確認待ち中の外部副作用ツール実行リクエスト。
+/// `Manual` 承認モード時やシェル実行ツール確認時に保持するツール承認待ち情報。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAgentToolApproval {
     /// リクエスト ID。
@@ -398,6 +398,8 @@ pub struct PendingAgentToolApproval {
     pub arguments: Value,
     /// ツールの説明文。
     pub description: String,
+    /// `run_shell_command` 用の構造化承認プレビュー（240 文字切り捨て禁止・全文表示用）。
+    pub shell_preview: Option<crate::ai::shell_tool::ShellApprovalPreview>,
 }
 
 pub use crate::ai::provider::AiApprovalMode;
@@ -2592,9 +2594,16 @@ impl AppController {
             tool_name,
             arguments,
             description,
+            shell_preview,
         } = evt
         {
-            self.handle_agent_tool_approval_event(request_id, &tool_name, arguments, description);
+            self.handle_agent_tool_approval_event(
+                request_id,
+                &tool_name,
+                arguments,
+                description,
+                shell_preview,
+            );
         }
         (false, false)
     }
@@ -2668,6 +2677,7 @@ impl AppController {
         tool_name: &str,
         arguments: Value,
         description: String,
+        shell_preview: Option<crate::ai::shell_tool::ShellApprovalPreview>,
     ) {
         self.ai_chat.agent_busy = false;
         self.ai_chat.streaming_preview.clear();
@@ -2681,10 +2691,10 @@ impl AppController {
             tool_name: tool_name.to_owned(),
             arguments,
             description,
+            shell_preview,
         });
         self.ai_chat.request_scroll(ChatScrollRequest::ForceBottom);
-        self.ai_chat.status_banner =
-            format!("Manual 承認待ち: ツール `{tool_name}` の実行許可が必要です");
+        self.ai_chat.status_banner = format!("承認待ち: ツール `{tool_name}` の実行許可が必要です");
     }
 
     fn handle_agent_exited_event(&mut self, reason: &str) -> (bool, bool) {
@@ -5297,6 +5307,7 @@ mod tests {
             tool_name: "ext_tool".to_owned(),
             arguments: serde_json::json!({}),
             description: "desc".to_owned(),
+            shell_preview: None,
         });
         assert!(controller.ai_chat.can_cancel());
         assert!(controller.start_ai_prompt_async("追加指示").is_err());
@@ -5483,6 +5494,7 @@ mod tests {
             tool_name: "ext_tool".to_owned(),
             arguments: serde_json::json!({}),
             description: "desc".to_owned(),
+            shell_preview: None,
         });
         assert!(controller.ai_chat.can_cancel());
         let (fatal_exit, _) = controller.handle_agent_host_event(AgentHostEvent::AgentError {
@@ -5500,6 +5512,7 @@ mod tests {
             tool_name: "orphan".to_owned(),
             arguments: serde_json::json!({}),
             description: "desc".to_owned(),
+            shell_preview: None,
         });
         controller.ai_chat.pending_question = Some(PendingAgentQuestionSnapshot {
             request_id: "req4".to_owned(),
@@ -5691,6 +5704,7 @@ mod tests {
             tool_name: "external_export".to_owned(),
             arguments: serde_json::json!({}),
             description: "desc".to_owned(),
+            shell_preview: None,
         });
         assert_eq!(controller.ai_chat.streaming_preview, "");
         assert!(
@@ -5747,6 +5761,7 @@ mod tests {
             tool_name: "apply_draft_edit_command".to_owned(),
             arguments: serde_json::json!({}),
             description: "desc".to_owned(),
+            shell_preview: None,
         });
         assert!(controller.ai_chat.pending_tool_approval.is_some());
         let _ = controller.ai_chat.take_scroll_request();
@@ -5907,21 +5922,19 @@ mod tests {
         assert!(controller.force_approve_pending_ai_proposal().is_err());
     }
 
-    #[test]
-    fn quality_gate_violation_retains_proposal_for_force_apply_and_undo_in_manual_and_autopilot()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::core::ids::{ClipId, ClipRef, LayerId, LayerRef};
+    fn build_out_of_bounds_subtitle_plan() -> Result<super::AiEditPlan, Box<dyn std::error::Error>>
+    {
+        use crate::core::ids::{ClipId, LayerId, LayerRef};
         use crate::core::time::{FrameCount, FrameIndex};
         use crate::media::visual_properties::{SubtitleProperties, VisualProperties};
         use crate::timeline::command::{EditCommand, NewClipKind, NewClipSpec};
 
-        // 画面完全外へはみ出す字幕（Required QualityGateViolation）を生成する提案
         let mut out_sub = SubtitleProperties::new("画面外テスト字幕");
         out_sub.visual = VisualProperties {
             y: crate::core::animation::AnimatedParameter::constant(999.0),
             ..VisualProperties::default()
         };
-        let add_layer_and_sub = EditCommand::Batch {
+        let command = EditCommand::Batch {
             commands: vec![
                 EditCommand::AddLayer {
                     temp_id: None,
@@ -5945,13 +5958,22 @@ mod tests {
                 },
             ],
         };
-        let plan = super::AiEditPlan {
-            command: add_layer_and_sub,
+        Ok(super::AiEditPlan {
+            command,
             summary_lines: vec!["画面外字幕を追加".to_owned()],
             raw_json: "{}".to_owned(),
             reply_note: None,
             affected_targets: Vec::new(),
-        };
+        })
+    }
+
+    #[test]
+    fn quality_gate_violation_retains_proposal_for_force_apply_and_undo_in_manual_and_autopilot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::core::ids::{ClipId, ClipRef};
+        use crate::timeline::command::EditCommand;
+
+        let plan = build_out_of_bounds_subtitle_plan()?;
 
         // 1) Manual 承認失敗時は pending_proposal を破棄せず警告付きで保持 → 強制適用 → 1-click Undo 可能
         let mut controller = AppController::new();
@@ -5968,7 +5990,7 @@ mod tests {
             .as_ref()
             .ok_or("proposal must be retained on quality gate violation")?;
         assert!(retained.allow_force_apply);
-        assert!(!retained.quality_gate_warnings.is_empty());
+        assert_ne!(retained.quality_gate_warnings.len(), 0);
         assert!(retained.quality_gate_summary.is_some());
         assert!(controller.ai_chat.last_error.is_none());
 
@@ -5987,12 +6009,13 @@ mod tests {
             plan,
             serde_json::json!({}),
         );
-        let auto_retained = auto_ctrl
-            .ai_chat
-            .pending_proposal
-            .as_ref()
-            .ok_or("autopilot must fall back to pending_proposal on quality gate violation")?;
-        assert!(auto_retained.allow_force_apply);
+        assert!(
+            auto_ctrl
+                .ai_chat
+                .pending_proposal
+                .as_ref()
+                .is_some_and(|p| p.allow_force_apply)
+        );
         auto_ctrl.force_approve_pending_ai_proposal()?;
         assert_eq!(auto_ctrl.document.layers.len(), 1);
 
@@ -6007,7 +6030,6 @@ mod tests {
             affected_targets: Vec::new(),
         };
         let mut err_ctrl = AppController::new();
-        err_ctrl.ai_chat.approval_mode = AiApprovalMode::Manual;
         err_ctrl.ai_chat.pending_proposal = Some(super::PendingAiProposal::new(
             "削除".to_owned(),
             "mock".to_owned(),

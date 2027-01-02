@@ -8,7 +8,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, div, px, rgba,
 };
 
-use crate::ai::provider::{AgentRuntimeSettings, VisionPackingMode};
+use crate::ai::provider::{AgentRuntimeSettings, ShellExecutionApprovalMode, VisionPackingMode};
 use crate::ai::settings::UsageDisplayPreference;
 use crate::ui::ai_chat_panel::AiChatState;
 use crate::ui::i18n::tr;
@@ -107,6 +107,7 @@ fn render_agent_safety_card(
     }
 
     let vision_controls = render_vision_compression_controls(cur, cx);
+    let shell_controls = render_shell_execution_controls(cur, cx);
 
     v_flex()
         .w_full()
@@ -121,12 +122,101 @@ fn render_agent_safety_card(
         .child(interval_row)
         .child(batch_row)
         .child(vision_controls)
+        .child(shell_controls)
         .child(
             div()
                 .text_xs()
                 .text_color(rgba(0x94a3_b8ff))
                 .child(tr("ai.settings_agy_interval_note")),
         )
+        .into_any_element()
+}
+
+fn render_shell_execution_controls(
+    cur: &AgentRuntimeSettings,
+    cx: &mut Context<SeaEditorWindow>,
+) -> AnyElement {
+    let mut mode_row = h_flex()
+        .w_full()
+        .min_w(px(0.))
+        .items_center()
+        .gap_1p5()
+        .flex_wrap()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(0xcbd5_e1ff))
+                .child(tr("ai.settings_shell_mode_label")),
+        );
+    for (idx, (mode, label_key)) in [
+        (
+            ShellExecutionApprovalMode::AutoSafe,
+            "ai.settings_shell_mode_auto_safe",
+        ),
+        (
+            ShellExecutionApprovalMode::AskOnRisky,
+            "ai.settings_shell_mode_ask_on_risky",
+        ),
+        (
+            ShellExecutionApprovalMode::AlwaysAsk,
+            "ai.settings_shell_mode_always_ask",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mode = *mode;
+        let mut btn = Button::new(("ai-modal-shell-mode", idx))
+            .xsmall()
+            .label(tr(label_key));
+        btn = if cur.shell_approval_mode == mode {
+            btn.primary()
+        } else {
+            btn.outline()
+        };
+        mode_row = mode_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+            let mut next = this.controller.ai_chat.runtime_settings.clone();
+            next.shell_approval_mode = mode;
+            this.controller.ai_chat.apply_runtime_settings(next);
+            cx.notify();
+        })));
+    }
+
+    let mut timeout_row = h_flex()
+        .w_full()
+        .min_w(px(0.))
+        .items_center()
+        .gap_1p5()
+        .flex_wrap()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(0xcbd5_e1ff))
+                .child(tr("ai.settings_shell_timeout_label")),
+        );
+    for (idx, &secs) in [15_u64, 30, 60, 120].iter().enumerate() {
+        let mut btn = Button::new(("ai-modal-shell-timeout", idx))
+            .xsmall()
+            .label(format!("{secs}s"));
+        btn = if cur.shell_timeout_secs == secs {
+            btn.primary()
+        } else {
+            btn.outline()
+        };
+        timeout_row = timeout_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+            let mut next = this.controller.ai_chat.runtime_settings.clone();
+            next.shell_timeout_secs = secs;
+            this.controller.ai_chat.apply_runtime_settings(next);
+            cx.notify();
+        })));
+    }
+
+    v_flex()
+        .w_full()
+        .min_w(px(0.))
+        .gap_1p5()
+        .child(mode_row)
+        .child(timeout_row)
         .into_any_element()
 }
 

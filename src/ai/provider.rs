@@ -992,7 +992,32 @@ pub enum VisionPackingMode {
     Individual,
 }
 
-/// エージェント実行時の安全制御・レート制限・Vision バッチ設定。
+/// シェル実行ツール（`run_shell_command`）の 3 段階承認モード。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellExecutionApprovalMode {
+    /// 危険操作以外は自動実行する（`HighRisk` のみユーザー承認、`Blocked` は常に拒否）。
+    AutoSafe,
+    /// 安全な読み取り専用操作のみ自動実行し、変更・ネットワーク・高リスク操作で確認する（既定）。
+    #[default]
+    AskOnRisky,
+    /// すべてのコマンド実行前に毎回確認する（`Blocked` は常に拒否）。
+    AlwaysAsk,
+}
+
+impl ShellExecutionApprovalMode {
+    /// JSON / 監査ログ用の固定識別文字列を返す。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoSafe => "auto_safe",
+            Self::AskOnRisky => "ask_on_risky",
+            Self::AlwaysAsk => "always_ask",
+        }
+    }
+}
+
+/// エージェント実行時の安全制御・レート制限・Vision バッチ・シェル実行設定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeSettings {
     /// 1 ターンあたりの自律ステップ（ツール／LLM 呼出）上限。`0` は無制限。
@@ -1022,6 +1047,16 @@ pub struct AgentRuntimeSettings {
     /// コンタクトシート各タイルの長辺上限ピクセル数 (`128..=1024`、既定 `320`)。
     #[serde(default = "default_vision_contact_sheet_tile_px")]
     pub vision_contact_sheet_tile_px: u32,
+    /// シェル実行ツールの承認モード（既定 `AskOnRisky`）。
+    #[serde(default)]
+    pub shell_approval_mode: ShellExecutionApprovalMode,
+    /// シェル実行ツールのタイムアウト秒数 (`5..=120`、既定 `30`)。
+    #[serde(default = "default_shell_timeout_secs")]
+    pub shell_timeout_secs: u64,
+}
+
+const fn default_shell_timeout_secs() -> u64 {
+    30
 }
 
 const fn default_vision_batch_size() -> usize {
@@ -1060,9 +1095,16 @@ impl Default for AgentRuntimeSettings {
             vision_contact_sheet_cols: default_vision_contact_sheet_cols(),
             vision_contact_sheet_rows: default_vision_contact_sheet_rows(),
             vision_contact_sheet_tile_px: default_vision_contact_sheet_tile_px(),
+            shell_approval_mode: ShellExecutionApprovalMode::default(),
+            shell_timeout_secs: default_shell_timeout_secs(),
         }
     }
 }
+
+/// シェル実行タイムアウトの最小秒数。
+pub const MIN_SHELL_TIMEOUT_SECS: u64 = 5;
+/// シェル実行タイムアウトの最大秒数。
+pub const MAX_SHELL_TIMEOUT_SECS: u64 = 120;
 
 /// Vision 1 バッチあたり最小画像枚数 (`Individual` モード用)。
 pub const MIN_VISION_BATCH_SIZE: usize = 1;
@@ -1111,6 +1153,10 @@ impl AgentRuntimeSettings {
             vision_contact_sheet_tile_px: self
                 .vision_contact_sheet_tile_px
                 .clamp(MIN_CONTACT_SHEET_TILE_PX, MAX_CONTACT_SHEET_TILE_PX),
+            shell_approval_mode: self.shell_approval_mode,
+            shell_timeout_secs: self
+                .shell_timeout_secs
+                .clamp(MIN_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS),
         }
     }
 
@@ -1120,6 +1166,11 @@ impl AgentRuntimeSettings {
     ///
     /// いずれかのフィールドが許可範囲外の場合。
     pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_SHELL_TIMEOUT_SECS..=MAX_SHELL_TIMEOUT_SECS).contains(&self.shell_timeout_secs) {
+            return Err(format!(
+                "runtime.shell_timeout_secs は {MIN_SHELL_TIMEOUT_SECS}..={MAX_SHELL_TIMEOUT_SECS} の範囲で指定してください"
+            ));
+        }
         if !(MIN_VISION_BATCH_SIZE..=MAX_VISION_BATCH_SIZE).contains(&self.vision_batch_size) {
             return Err(format!(
                 "runtime.vision_batch_size は {MIN_VISION_BATCH_SIZE}..={MAX_VISION_BATCH_SIZE} の範囲で指定してください"
