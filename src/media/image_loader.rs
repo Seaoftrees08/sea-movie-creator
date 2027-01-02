@@ -110,7 +110,7 @@ pub fn load_image_bytes_into_cache(
     Ok(frame)
 }
 
-/// 長辺が `max_edge` を超える場合のみ縦横比を保って高品質フィルタで縮小する。
+/// 借用フレームを長辺 `max_edge` 以内へ縦横比維持で縮小し BGRA8 で返す（`Bgra8` 入力時はゼロコピー参照）。
 ///
 /// # Errors
 ///
@@ -120,6 +120,44 @@ pub fn load_image_bytes_into_cache(
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
+pub fn downscale_frame_ref_to_bgra8(
+    frame: &VideoFrameBuffer,
+    max_edge: u32,
+) -> Result<VideoFrameBuffer, MediaError> {
+    let limit = max_edge.max(1);
+    let longest = frame.width.max(frame.height);
+    if longest <= limit {
+        return VideoFrameBuffer::new_bgra8(frame.width, frame.height, frame.to_bgra8());
+    }
+
+    let ratio = f64::from(limit) / f64::from(longest);
+    let target_w = ((f64::from(frame.width) * ratio).round() as u32).clamp(1, limit);
+    let target_h = ((f64::from(frame.height) * ratio).round() as u32).clamp(1, limit);
+
+    let resized = if frame.format == super::decoder::FramePixelFormat::Bgra8 {
+        let img = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(frame.width, frame.height, &frame.data)
+            .ok_or(MediaError::InvalidDimensions {
+                width: frame.width,
+                height: frame.height,
+            })?;
+        image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3)
+    } else {
+        let bgra = frame.to_bgra8();
+        let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(frame.width, frame.height, bgra)
+            .ok_or(MediaError::InvalidDimensions {
+                width: frame.width,
+                height: frame.height,
+            })?;
+        image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3)
+    };
+    VideoFrameBuffer::new_bgra8(target_w, target_h, resized.into_raw())
+}
+
+/// 長辺が `max_edge` を超える場合のみ縦横比を保って高品質フィルタで縮小する。
+///
+/// # Errors
+///
+/// バッファサイズ不整合時。
 pub fn downscale_bgra8_if_needed(
     frame: VideoFrameBuffer,
     max_edge: Option<u32>,
@@ -131,20 +169,7 @@ pub fn downscale_bgra8_if_needed(
     if longest <= limit {
         return Ok(frame);
     }
-
-    let ratio = f64::from(limit) / f64::from(longest);
-    let target_w = ((f64::from(frame.width) * ratio).round() as u32).max(1);
-    let target_h = ((f64::from(frame.height) * ratio).round() as u32).max(1);
-
-    let bgra = frame.to_bgra8();
-    let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(frame.width, frame.height, bgra).ok_or(
-        MediaError::InvalidDimensions {
-            width: frame.width,
-            height: frame.height,
-        },
-    )?;
-    let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3);
-    VideoFrameBuffer::new_bgra8(target_w, target_h, resized.into_raw())
+    downscale_frame_ref_to_bgra8(&frame, limit)
 }
 
 #[cfg(test)]

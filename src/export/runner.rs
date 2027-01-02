@@ -230,6 +230,7 @@ pub struct ExportMediaSources {
     frame_cache: FrameCache,
     audio_mixer: AudioMixer,
     video_decoders: HashMap<AssetId, Box<dyn VideoDecoder>>,
+    max_image_edge: Option<u32>,
 }
 
 impl Default for ExportMediaSources {
@@ -247,7 +248,13 @@ impl ExportMediaSources {
             frame_cache: FrameCache::new(512 * 1024 * 1024),
             audio_mixer: AudioMixer::new(),
             video_decoders: HashMap::new(),
+            max_image_edge: None,
         }
+    }
+
+    /// 静止画ロード時の長辺上限（px）を設定する。
+    pub fn set_max_image_edge(&mut self, max_edge: Option<u32>) {
+        self.max_image_edge = max_edge;
     }
 
     /// 既存アプリコントローラのキャッシュ済みフレームおよび音声 PCM を引き継ぐ。
@@ -284,7 +291,7 @@ impl ExportMediaSources {
                 AssetKind::Image { .. } => {
                     let existing = FrameCacheKey::new(asset.id.clone(), 0, 100);
                     if self.frame_cache.get(&existing).is_none()
-                        && let Ok(buf) = load_image_file(&path, None)
+                        && let Ok(buf) = load_image_file(&path, self.max_image_edge)
                     {
                         self.frame_cache.insert(existing, Arc::new(buf));
                     }
@@ -315,6 +322,23 @@ impl ExportMediaSources {
     }
 
     fn ensure_frames_for_playhead(&mut self, doc: &ProjectDocument, playhead: FrameIndex) {
+        let needed_images = collect_image_assets_at_playhead(doc, playhead);
+        for asset_id in needed_images {
+            let key = FrameCacheKey::new(asset_id.clone(), 0, 100);
+            if self.frame_cache.get(&key).is_some() {
+                continue;
+            }
+            // LRU キャッシュ追い出し後も書き出し中に静止画が欠落しないよう必要時に再ロードする
+            if let Some(asset) = doc.find_asset(&asset_id)
+                && asset.status == AssetStatus::Available
+                && let Some(path) =
+                    resolve_existing_asset_path(&asset.path, self.project_dir.as_deref())
+                && let Ok(buf) = load_image_file(&path, self.max_image_edge)
+            {
+                self.frame_cache.insert(key, Arc::new(buf));
+            }
+        }
+
         let needed = collect_video_source_frames(doc, playhead);
         for (asset_id, src_idx) in needed {
             let key = FrameCacheKey::new(asset_id.clone(), src_idx, 100);
@@ -352,6 +376,26 @@ impl ExportMediaSources {
         let still = FrameCacheKey::new(asset_id.clone(), 0, 100);
         self.frame_cache.get(&still)
     }
+}
+
+fn collect_image_assets_at_playhead(doc: &ProjectDocument, playhead: FrameIndex) -> Vec<AssetId> {
+    let mut out = Vec::new();
+    for layer in &doc.layers {
+        if !layer.visible {
+            continue;
+        }
+        for clip in &layer.clips {
+            let start = clip.timeline_start.get();
+            let end = start.saturating_add(clip.duration.get());
+            if playhead.get() < start || playhead.get() >= end {
+                continue;
+            }
+            if let ClipKind::Image { asset_id, .. } = &clip.kind {
+                out.push(asset_id.clone());
+            }
+        }
+    }
+    out
 }
 
 fn collect_video_source_frames(doc: &ProjectDocument, playhead: FrameIndex) -> Vec<(AssetId, u64)> {
@@ -404,10 +448,23 @@ impl ExportCompositor {
         scene: &RenderScene,
         out_width: u32,
         out_height: u32,
-    ) -> Result<VideoFrameBuffer, CompositorError> {
+    ) -> VideoFrameBuffer {
         match self {
-            Self::Gpu(gpu) => gpu.render_scene_to_bgra8(scene, out_width, out_height),
-            Self::Cpu => Ok(render_scene_cpu_bgra8(scene, out_width, out_height)),
+            Self::Gpu(gpu) => match gpu.render_scene_to_bgra8(scene, out_width, out_height) {
+                Ok(frame) => frame,
+                Err(gpu_err) => {
+                    crate::core::logging::log_warn(
+                        "export::compositor",
+                        &format!(
+                            "GPU compositor failed ({gpu_err}); falling back to CPU compositor"
+                        ),
+                    );
+                    // GPU 合成が失敗した場合は以後 CPU 合成へフォールバックして書き出し完遂を優先する
+                    *self = Self::Cpu;
+                    render_scene_cpu_bgra8(scene, out_width, out_height)
+                }
+            },
+            Self::Cpu => render_scene_cpu_bgra8(scene, out_width, out_height),
         }
     }
 }
@@ -481,6 +538,7 @@ impl PluginChildSession {
             use std::io::BufRead as _;
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
+                crate::core::logging::log_warn("export::plugin_stderr", &line);
                 if let Ok(mut guard) = stderr_buf.lock() {
                     if guard.len() >= 24 {
                         guard.remove(0);
@@ -871,7 +929,30 @@ pub fn run_export_job(
         "メディア・共有メモリを準備しています...",
     );
 
+    // Ken Burns 拡大耐性として出力長辺の 2 倍を確保しつつ、巨大原寸画像の過剰確保を防ぐ
+    if sources.max_image_edge.is_none() {
+        let export_max_edge = request
+            .width
+            .max(request.height)
+            .saturating_mul(2)
+            .clamp(2048, 4096);
+        sources.set_max_image_edge(Some(export_max_edge));
+    }
     sources.preload_document_assets(doc, request.sample_rate);
+    crate::core::logging::log_info(
+        "export::runner",
+        &format!(
+            "starting export job (plugin={}, preset={}, size={}x{}, frames={}..{} ({total_frames}f), max_image_edge={:?}, output={})",
+            request.plugin_id,
+            request.preset_id,
+            request.width,
+            request.height,
+            request.start_frame.get(),
+            request.end_frame.get(),
+            sources.max_image_edge,
+            request.output_path.display()
+        ),
+    );
     if let Some(parent) = request.output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -907,12 +988,39 @@ pub fn run_export_job(
         started,
     };
     let result = stream_timeline_to_plugin(&mut ctx, &mut on_progress);
+    finalize_export_job_result(
+        result,
+        session,
+        request,
+        total_frames,
+        started,
+        &mut on_progress,
+    )
+}
 
+fn finalize_export_job_result(
+    result: Result<ExportOutcome, ExportError>,
+    session: PluginChildSession,
+    request: &ExportJobRequest,
+    total_frames: u64,
+    started: Instant,
+    on_progress: &mut impl FnMut(&ExportProgress),
+) -> Result<ExportOutcome, ExportError> {
     match result {
         Ok(outcome) => {
             session.shutdown(false)?;
+            crate::core::logging::log_info(
+                "export::runner",
+                &format!(
+                    "export completed (frames={}, size_bytes={}, elapsed_ms={}, output={})",
+                    outcome.frames_encoded,
+                    outcome.file_size_bytes,
+                    started.elapsed().as_millis(),
+                    outcome.output_path.display()
+                ),
+            );
             emit_progress(
-                &mut on_progress,
+                on_progress,
                 ExportPhase::Completed,
                 total_frames,
                 total_frames,
@@ -923,6 +1031,17 @@ pub fn run_export_job(
         }
         Err(err) => {
             let is_cancelled = matches!(err, ExportError::Cancelled);
+            if is_cancelled {
+                crate::core::logging::log_warn(
+                    "export::runner",
+                    &format!(
+                        "export cancelled after {} ms",
+                        started.elapsed().as_millis()
+                    ),
+                );
+            } else {
+                crate::core::logging::log_error("export::runner", &format!("export failed: {err}"));
+            }
             let _ = session.shutdown(is_cancelled);
             if request.output_path.exists() {
                 let _ = fs::remove_file(&request.output_path);
@@ -933,7 +1052,7 @@ pub fn run_export_job(
                 ExportPhase::Failed
             };
             emit_progress(
-                &mut on_progress,
+                on_progress,
                 phase,
                 0,
                 total_frames,
@@ -1050,8 +1169,7 @@ fn stream_timeline_to_plugin(
         let scene = build_render_scene(ctx.doc, abs_frame, &mut |id, idx| {
             ctx.sources.lookup_frame(id, idx)
         });
-        let mut rendered =
-            compositor.render_scene(&scene, ctx.request.width, ctx.request.height)?;
+        let mut rendered = compositor.render_scene(&scene, ctx.request.width, ctx.request.height);
         if ctx.pixel_format == PixelFormat::Rgba8 {
             convert_bgra_to_rgba_in_place(&mut rendered.data);
         }
@@ -1068,13 +1186,24 @@ fn stream_timeline_to_plugin(
             flush_audio_until(ctx, &mut audio_state, next_target.min(audio_end_target))?;
         }
 
+        let completed = offset.saturating_add(1);
+        let milestone_step = (total_frames / 10).max(1);
+        if completed % milestone_step == 0 || completed == total_frames {
+            crate::core::logging::log_info(
+                "export::runner",
+                &format!(
+                    "export progress {completed}/{total_frames} frames (elapsed_ms={})",
+                    ctx.started.elapsed().as_millis()
+                ),
+            );
+        }
         emit_progress(
             on_progress,
             ExportPhase::Encoding,
-            offset.saturating_add(1),
+            completed,
             total_frames,
             ctx.started,
-            &format!("フレーム {}/{total_frames} エンコード中...", offset + 1),
+            &format!("フレーム {completed}/{total_frames} エンコード中..."),
         );
     }
 
@@ -1164,17 +1293,52 @@ pub fn spawn_export_job(
     let (result_tx, result_rx) = mpsc::channel();
 
     thread::spawn(move || {
-        let res = run_export_job(
-            &doc,
-            &registry,
-            &request,
-            &mut sources,
-            &thread_cancel,
-            |prog| {
-                let _ = progress_tx.send(prog.clone());
-            },
-        )
-        .map_err(|err| err.to_string());
+        let started = Instant::now();
+        let last_stage = Arc::new(Mutex::new("初期化中".to_owned()));
+        let stage_for_cb = Arc::clone(&last_stage);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_export_job(
+                &doc,
+                &registry,
+                &request,
+                &mut sources,
+                &thread_cancel,
+                |prog| {
+                    if let Ok(mut guard) = stage_for_cb.lock() {
+                        guard.clone_from(&prog.message);
+                    }
+                    let _ = progress_tx.send(prog.clone());
+                },
+            )
+            .map_err(|err| err.to_string())
+        }));
+        let res = match outcome {
+            Ok(inner) => inner,
+            Err(payload) => {
+                let stage = last_stage
+                    .lock()
+                    .map_or_else(|_| "不明".to_owned(), |s| s.clone());
+                let detail = extract_panic_message(payload.as_ref());
+                let err_msg = format!("書き出し中に内部エラーが発生しました ({stage}): {detail}");
+                crate::core::logging::log_error("export::runner", &err_msg);
+                if request.output_path.exists() {
+                    let _ = fs::remove_file(&request.output_path);
+                }
+                let total_frames = request
+                    .end_frame
+                    .get()
+                    .saturating_sub(request.start_frame.get());
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let _ = progress_tx.send(ExportProgress {
+                    phase: ExportPhase::Failed,
+                    frames_completed: 0,
+                    total_frames,
+                    elapsed_ms,
+                    message: err_msg.clone(),
+                });
+                Err(err_msg)
+            }
+        };
         let _ = result_tx.send(res);
     });
 
@@ -1215,4 +1379,89 @@ fn emit_progress(
         elapsed_ms,
         message: message.to_owned(),
     });
+}
+
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ids::{ClipId, LayerId};
+    use crate::core::time::FrameCount;
+    use crate::media::visual_properties::VisualProperties;
+    use crate::timeline::document::{Asset, AssetPath, Clip, Layer};
+
+    #[test]
+    fn extract_panic_message_handles_str_string_and_unknown_payloads() {
+        let s: &str = "boom str";
+        assert_eq!(extract_panic_message(&s), "boom str");
+        let owned = "boom string".to_owned();
+        assert_eq!(extract_panic_message(&owned), "boom string");
+        assert_eq!(extract_panic_message(&42_u32), "unknown panic payload");
+    }
+
+    #[test]
+    fn export_media_sources_reloads_missing_still_image_at_playhead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sea_export_reload_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir)?;
+        let img_path = temp_dir.join("big.png");
+        let img = image::RgbaImage::from_pixel(3000, 1500, image::Rgba([255, 0, 0, 255]));
+        img.save(&img_path)?;
+
+        let asset_id = AssetId::new("a_img")?;
+        let mut doc = ProjectDocument::new("reload_test");
+        doc.assets.push(Asset {
+            id: asset_id.clone(),
+            name: "big.png".to_owned(),
+            path: AssetPath::from_absolute(img_path.to_string_lossy().into_owned()),
+            kind: AssetKind::Image {
+                width: 3000,
+                height: 1500,
+            },
+            status: AssetStatus::Available,
+        });
+        let mut layer = Layer::new(LayerId::new("l_main")?, "Main");
+        layer.clips.push(Clip {
+            id: ClipId::new("c_img")?,
+            name: "big".to_owned(),
+            timeline_start: FrameIndex::new(0),
+            duration: FrameCount::new(30)?,
+            effect_offset_frames: 0,
+            effect_duration_frames: None,
+            midpoints: Vec::new(),
+            kind: ClipKind::Image {
+                asset_id: asset_id.clone(),
+                visual: VisualProperties::default(),
+            },
+        });
+        doc.layers.push(layer);
+
+        let mut sources = ExportMediaSources::new(None);
+        sources.set_max_image_edge(Some(1024));
+        // preload を呼ばないコールドキャッシュ状態からでも再ロードされること
+        assert!(sources.lookup_frame(&asset_id, 0).is_none());
+        sources.ensure_frames_for_playhead(&doc, FrameIndex::new(0));
+        let loaded = sources
+            .lookup_frame(&asset_id, 0)
+            .ok_or("expected still image to be reloaded at playhead")?;
+        assert_eq!(loaded.width, 1024);
+        assert_eq!(loaded.height, 512);
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
 }

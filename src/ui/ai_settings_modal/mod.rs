@@ -8,7 +8,6 @@ mod models_tab;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gpui_kit::base::{Disableable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -452,33 +451,7 @@ fn settings_folder_for_chat(chat: &AiChatState) -> Option<PathBuf> {
 }
 
 fn open_directory_in_os(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|err| {
-        format!(
-            "設定フォルダの作成に失敗しました ({}): {err}",
-            dir.display()
-        )
-    })?;
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("explorer");
-        c.arg(dir);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(dir);
-        c
-    };
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(dir);
-        c
-    };
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|err| format!("フォルダを開けませんでした: {err}"))
+    crate::core::logging::open_directory_in_os(dir)
 }
 
 #[cfg(test)]

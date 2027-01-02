@@ -46,6 +46,7 @@ fn main() -> ExitCode {
         }
     }
 
+    sea_movie_creator::core::logging::init_logging(env!("CARGO_PKG_VERSION"));
     let _code = launch_app(open_project, auto_close_ms);
     ExitCode::SUCCESS
 }

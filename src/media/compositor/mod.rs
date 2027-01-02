@@ -5,8 +5,7 @@
 
 pub mod texture_pool;
 
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
@@ -610,6 +609,7 @@ pub struct WgpuCompositor {
     _dummy_bg_tex: wgpu::Texture,
     targets: Option<CompositorTargets>,
     texture_pool: GpuTexturePool,
+    last_gpu_error: Arc<Mutex<Option<String>>>,
 }
 
 impl WgpuCompositor {
@@ -627,13 +627,39 @@ impl WgpuCompositor {
         let adapter = request_best_adapter(&instance)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sea_wgpu_compositor_device"),
+            // 高解像度写真・4K 書き出しが 2048px 固定上限で panic しないようアダプタ実上限まで引き上げる
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|err| CompositorError::DeviceCreation(err.to_string()))?;
+
+        let last_gpu_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_slot = Arc::clone(&last_gpu_error);
+        device.on_uncaptured_error(Arc::new(move |err| {
+            crate::core::logging::log_error(
+                "media::compositor",
+                &format!("wgpu uncaptured error: {err}"),
+            );
+            let mut guard = err_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(err.to_string());
+            }
+        }));
+        let adapter_info = adapter.get_info();
+        crate::core::logging::log_info(
+            "media::compositor",
+            &format!(
+                "initialized wgpu compositor (adapter={}, backend={:?}, max_texture_dimension_2d={})",
+                adapter_info.name,
+                adapter_info.backend,
+                device.limits().max_texture_dimension_2d
+            ),
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sea_layer_composite_shader"),
@@ -678,6 +704,7 @@ impl WgpuCompositor {
             _dummy_bg_tex: dummy_bg_tex,
             targets: None,
             texture_pool: GpuTexturePool::new(),
+            last_gpu_error,
         })
     }
 
@@ -702,6 +729,19 @@ impl WgpuCompositor {
         let proj_h = scene.project_height.max(1);
         let ow = out_width.max(1);
         let oh = out_height.max(1);
+
+        *self
+            .last_gpu_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        if proj_w > max_dim || proj_h > max_dim || ow > max_dim || oh > max_dim {
+            let msg = format!(
+                "render target ({proj_w}x{proj_h} -> {ow}x{oh}) exceeds GPU max_texture_dimension_2d ({max_dim})"
+            );
+            crate::core::logging::log_warn("media::compositor", &msg);
+            return Err(CompositorError::DeviceCreation(msg));
+        }
 
         let targets = self
             .targets
@@ -743,7 +783,28 @@ impl WgpuCompositor {
             &targets_ref.output.0
         };
 
-        self.readback_texture_bgra8(encoder, readback_source_tex, ow, oh)
+        let readback_res = self.readback_texture_bgra8(encoder, readback_source_tex, ow, oh);
+        let gpu_error = self
+            .last_gpu_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(err_msg) = gpu_error {
+            // 未捕捉 GPU エラー後は無効化されたキャッシュ済みターゲット/テクスチャを再利用しないよう破棄する
+            self.targets = None;
+            self.texture_pool.clear();
+            return Err(CompositorError::DeviceCreation(format!(
+                "wgpu uncaptured error: {err_msg}"
+            )));
+        }
+        match readback_res {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.targets = None;
+                self.texture_pool.clear();
+                Err(err)
+            }
+        }
     }
 
     fn encode_blit_downscale(

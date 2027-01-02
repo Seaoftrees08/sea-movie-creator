@@ -47,19 +47,19 @@ use crate::ui::menu_bar::{
     DeleteClip, DuplicateClip, ExportSelectionDialogAction, ImportMedia, MenuCheckState,
     NewProject, NextBoundaryAction, NudgeDownAction, NudgeLeftAction, NudgeRightAction,
     NudgeUpAction, OpenAiSettingsAction, OpenExportDialog, OpenExternalToolsAction,
-    OpenKeyConfigAction, OpenProject, PasteClip, PrevBoundaryAction, PreviewOverlayChecks,
-    PreviewZoom50Action, PreviewZoom100Action, PreviewZoom200Action, PreviewZoomFitAction, QuitApp,
-    RedoAction, ReloadLanguagePacksAction, RemoveMidpointAction, RotateLeftAction,
-    RotateRightAction, SaveProject, SaveProjectAs, SeekEnd, SeekStart, SelectAllClips,
-    SelectLanguageAction, SetPlayheadFollowCenterAction, SetPlayheadFollowOffAction,
-    SetPlayheadFollowPageAction, SetSelectionEndAction, SetSelectionStartAction,
-    SetTimelineLengthAction, ShowTabAiChatAction, ShowTabClipInspectorAction,
-    ShowTabLayerListAction, ShowTabProjectInfoAction, SnapTimelineLengthAutoAction, SplitClip,
-    StepBackHalfSecAction, StepBackOneFrame, StepForwardHalfSecAction, StepForwardOneFrame,
-    StopPlaybackAction, TimelineZoomIn, TimelineZoomOut, ToggleFollowSelectedOnSeekAction,
-    TogglePlayPause, TogglePreviewGridAction, TogglePreviewGuidesAction,
-    TogglePreviewWaveformAction, ToggleReturnToStartOnStopAction, UndoAction,
-    apply_key_config_bindings, setup_menus, update_app_menus,
+    OpenKeyConfigAction, OpenLogFolderAction, OpenProject, PasteClip, PrevBoundaryAction,
+    PreviewOverlayChecks, PreviewZoom50Action, PreviewZoom100Action, PreviewZoom200Action,
+    PreviewZoomFitAction, QuitApp, RedoAction, ReloadLanguagePacksAction, RemoveMidpointAction,
+    RotateLeftAction, RotateRightAction, SaveProject, SaveProjectAs, SeekEnd, SeekStart,
+    SelectAllClips, SelectLanguageAction, SetPlayheadFollowCenterAction,
+    SetPlayheadFollowOffAction, SetPlayheadFollowPageAction, SetSelectionEndAction,
+    SetSelectionStartAction, SetTimelineLengthAction, ShowTabAiChatAction,
+    ShowTabClipInspectorAction, ShowTabLayerListAction, ShowTabProjectInfoAction,
+    SnapTimelineLengthAutoAction, SplitClip, StepBackHalfSecAction, StepBackOneFrame,
+    StepForwardHalfSecAction, StepForwardOneFrame, StopPlaybackAction, TimelineZoomIn,
+    TimelineZoomOut, ToggleFollowSelectedOnSeekAction, TogglePlayPause, TogglePreviewGridAction,
+    TogglePreviewGuidesAction, TogglePreviewWaveformAction, ToggleReturnToStartOnStopAction,
+    UndoAction, apply_key_config_bindings, setup_menus, update_app_menus,
 };
 use crate::ui::preview::DragModifiers;
 use crate::ui::preview_panel::render_preview_panel;
@@ -1176,6 +1176,20 @@ impl SeaEditorWindow {
         )
     }
 
+    fn handle_open_log_folder_action(
+        &mut self,
+        _: &OpenLogFolderAction,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let status = match crate::core::logging::open_log_dir_in_os() {
+            Ok(dir) => format!("ログフォルダを開きました: {}", dir.display()),
+            Err(msg) => msg,
+        };
+        self.controller.status_message = status;
+        cx.notify();
+    }
+
     fn bind_view_and_settings_actions(root: Div, cx: &mut Context<Self>) -> Div {
         let with_view = root
             .on_action(
@@ -1228,6 +1242,7 @@ impl SeaEditorWindow {
             .on_action(cx.listener(|this, _: &OpenAiSettingsAction, window, cx| {
                 this.open_ai_settings_modal(AiSettingsTab::ApiKeys, window, cx);
             }))
+            .on_action(cx.listener(Self::handle_open_log_folder_action))
             .on_action(cx.listener(|this, _: &TogglePreviewGuidesAction, _, cx| {
                 this.controller.show_preview_guides = !this.controller.show_preview_guides;
                 this.reload_app_menus(cx);

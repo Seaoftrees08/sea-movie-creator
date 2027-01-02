@@ -2237,6 +2237,7 @@ impl AppController {
     }
 
     fn finish_running_job_error(&mut self, err_msg: &str) {
+        crate::core::logging::log_error("ai::chat", err_msg);
         self.ai_chat.streaming_preview.clear();
         let activity = self
             .ai_chat

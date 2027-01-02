@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Side, Sizable as _, h_flex, v_flex};
@@ -78,6 +79,8 @@ pub struct ExportDialogState {
     pub last_progress: Option<ExportProgress>,
     /// 直近のエラー表示。
     pub last_error: Option<String>,
+    /// 診断ログコピー用キャッシュ（エラー発生時に 1 回だけ生成して再描画コストを避ける）。
+    pub last_error_diagnostic: Option<String>,
     /// 直近の完了結果。
     pub last_completed: Option<ExportOutcome>,
     /// バックグラウンドで実行中のジョブハンドル。
@@ -178,7 +181,7 @@ impl ExportDialogState {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         self.is_open = true;
-        self.last_error = None;
+        self.clear_error();
         self.last_completed = None;
         self.selected_preset_idx = 0;
         self.ensure_valid_visible_selection(base_dir);
@@ -349,6 +352,18 @@ impl ExportDialogState {
             .insert(key.to_owned(), serde_json::Value::String(value));
     }
 
+    /// 書き出しエラーとマスク済み診断コピー文字列を 1 回だけ確定して保存する。
+    pub fn set_error(&mut self, err: String) {
+        self.last_error_diagnostic = Some(build_export_diagnostic_copy(&err));
+        self.last_error = Some(err);
+    }
+
+    /// 書き出しエラーと診断コピーキャッシュをクリアする。
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+        self.last_error_diagnostic = None;
+    }
+
     /// 実行中のジョブから進捗・完了イベントを非ブロッキングで吸い上げる。
     pub fn poll_job(&mut self) -> bool {
         let mut changed = false;
@@ -362,18 +377,18 @@ impl ExportDialogState {
         match handle.result_rx.try_recv() {
             Ok(Ok(outcome)) => {
                 self.last_completed = Some(outcome);
-                self.last_error = None;
+                self.clear_error();
                 self.running_job = None;
                 changed = true;
             }
             Ok(Err(err)) => {
-                self.last_error = Some(err);
+                self.set_error(err);
                 self.running_job = None;
                 changed = true;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.last_error = Some("書き出しスレッドが予期せず終了しました".to_owned());
+                self.set_error("書き出しスレッドが予期せず終了しました".to_owned());
                 self.running_job = None;
                 changed = true;
             }
@@ -1375,14 +1390,11 @@ fn render_progress_and_actions(
         );
     }
     if let Some(err) = &state.last_error {
-        section = section.child(
-            div()
-                .p_2()
-                .rounded(px(4.))
-                .bg(rgba(0x6e20_20ff))
-                .text_xs()
-                .child(format!("エラー: {err}")),
-        );
+        section = section.child(render_export_error_banner(
+            err,
+            state.last_error_diagnostic.as_deref(),
+            cx,
+        ));
     }
     if let Some(done) = &state.last_completed {
         section = section.child(
@@ -1411,7 +1423,7 @@ fn render_progress_and_actions(
     if can_start {
         start_btn = start_btn.on_click(cx.listener(|this, _, _, cx| {
             if let Err(err) = this.controller.start_export_from_dialog() {
-                this.controller.export_dialog.last_error = Some(err);
+                this.controller.export_dialog.set_error(err);
             }
             cx.notify();
         }));
@@ -1433,6 +1445,64 @@ fn render_progress_and_actions(
     section.child(action_row)
 }
 
+fn build_export_diagnostic_copy(err: &str) -> String {
+    let masked_err = crate::core::logging::redact_sensitive_text(err);
+    let recent = crate::core::logging::recent_logs_text();
+    if recent.is_empty() {
+        format!("Error: {masked_err}")
+    } else {
+        format!("Error: {masked_err}\n\n--- Recent Diagnostic Logs ---\n{recent}")
+    }
+}
+
+fn render_export_error_banner(
+    err: &str,
+    diagnostic_copy: Option<&str>,
+    cx: &mut Context<SeaEditorWindow>,
+) -> Div {
+    let diag_copy = diagnostic_copy.map_or_else(
+        || {
+            format!(
+                "Error: {}",
+                crate::core::logging::redact_sensitive_text(err)
+            )
+        },
+        ToOwned::to_owned,
+    );
+    v_flex()
+        .gap_2()
+        .p_2()
+        .rounded(px(4.))
+        .bg(rgba(0x6e20_20ff))
+        .text_xs()
+        .child(div().child(format!("エラー: {err}")))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .justify_end()
+                .child(
+                    Clipboard::new("exp-error-copy")
+                        .value(diag_copy)
+                        .tooltip(tr("export.copy_diagnostic_log")),
+                )
+                .child(
+                    Button::new("exp-open-logs")
+                        .outline()
+                        .small()
+                        .label(tr("export.open_log_folder"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let status = match crate::core::logging::open_log_dir_in_os() {
+                                Ok(dir) => format!("ログフォルダを開きました: {}", dir.display()),
+                                Err(msg) => msg,
+                            };
+                            this.controller.status_message = status;
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,6 +1510,19 @@ mod tests {
         ExportPluginManifest, PluginCapabilities, PluginKind, PluginLicenseInfo, PresetSchema,
     };
     use crate::export::registry::DiscoveredPlugin;
+
+    #[test]
+    fn set_error_caches_redacted_diagnostic_copy() {
+        let mut state = ExportDialogState::default();
+        state.set_error("failed with x-goog-api-key: secret123".to_owned());
+        assert!(state.last_error.is_some());
+        let diag = state.last_error_diagnostic.as_deref().unwrap_or("");
+        assert!(!diag.contains("secret123"));
+        assert!(diag.contains("***REDACTED***"));
+        state.clear_error();
+        assert!(state.last_error.is_none());
+        assert!(state.last_error_diagnostic.is_none());
+    }
 
     #[test]
     fn resolution_preset_ensures_even_dimensions_and_merges_options() {
