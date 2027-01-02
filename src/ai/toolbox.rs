@@ -19,7 +19,9 @@ use crate::ai::audio_sync::{
     execute_align_cuts_to_beats, execute_analyze_audio_beats, execute_apply_audio_ducking,
 };
 use crate::ai::blueprint::{MovieBlueprint, compile_blueprint_to_edit_command};
-use crate::ai::bulk_edit::{execute_batch_update_clips, execute_batch_update_subtitles};
+use crate::ai::bulk_edit::{
+    execute_batch_delete_clips, execute_batch_update_clips, execute_batch_update_subtitles,
+};
 use crate::ai::capabilities::{InstalledExtensionSummary, collect_host_capabilities};
 use crate::ai::context_builder::build_timeline_context;
 use crate::ai::creative_brief::{
@@ -41,6 +43,9 @@ use crate::ai::quality_review::{
     execute_check_draft_quality, execute_render_draft_contact_sheet,
 };
 use crate::ai::reference_style::{AnalyzeReferenceVideoArgs, execute_analyze_reference_video};
+use crate::ai::shell_tool::{
+    execute_list_folder_files, execute_read_text_file, execute_run_shell_command,
+};
 use crate::ai::story_plan::{CompileStoryPlanArgs, execute_compile_story_plan};
 use crate::ai::style_pack::{
     ApplySceneLayoutArgs, GetStylePresetArgs, execute_apply_scene_layout, execute_get_style_preset,
@@ -501,6 +506,12 @@ impl HostToolRegistry {
         reg.register(Box::new(CompileMovieBlueprintTool));
         reg.register(Box::new(BatchUpdateSubtitlesTool));
         reg.register(Box::new(BatchUpdateClipsTool));
+        reg.register(Box::new(BatchDeleteClipsTool));
+        reg.register(Box::new(InstallGoogleFontTool));
+        reg.register(Box::new(ReloadUserDownloadedFontsTool));
+        reg.register(Box::new(ListFolderFilesTool));
+        reg.register(Box::new(ReadTextFileTool));
+        reg.register(Box::new(RunShellCommandTool));
         reg.register(Box::new(ApplyDraftEditCommandTool));
         reg.register(Box::new(ResetDraftToLiveTool));
         reg.register(Box::new(ValidateDraftPlanTool));
@@ -2105,6 +2116,216 @@ impl AgentTool for DetectVideoScenesTool {
 
     fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
         execute_detect_video_scenes(args, ctx)
+    }
+}
+
+struct BatchDeleteClipsTool;
+
+impl AgentTool for BatchDeleteClipsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "batch_delete_clips".to_owned(),
+            category: "timeline_edit".to_owned(),
+            description: "既存 bulk_edit 共通の filter 構造で不要・重複クリップを DraftSandbox から一括削除します（肯定的な絞り込み条件が 1 つ以上必須・保護クリップとロックレイヤーは自動スキップ）。".to_owned(),
+            safety_class: ToolSafetyClass::DraftMutation,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["filter"],
+                "properties": {
+                    "filter": {
+                        "type": "object",
+                        "description": "少なくとも 1 つの肯定的な絞り込み条件（clip_ids / layer_ids / layer_names / include_name_prefixes / time_range_frames / kinds）が必須。",
+                        "properties": {
+                            "clip_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_ids": { "type": "array", "items": { "type": "string" } },
+                            "layer_names": { "type": "array", "items": { "type": "string" } },
+                            "include_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "exclude_name_prefixes": { "type": "array", "items": { "type": "string" } },
+                            "time_range_frames": {
+                                "type": "object",
+                                "properties": {
+                                    "start": { "type": "integer", "minimum": 0 },
+                                    "end": { "type": "integer", "minimum": 0 }
+                                }
+                            },
+                            "kinds": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["image", "video", "subtitle", "audio"]
+                                }
+                            }
+                        }
+                    },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "expected_draft_revision": { "type": "integer", "minimum": 0 },
+                    "operation_id": { "type": "string" }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_batch_delete_clips(args, ctx)
+    }
+}
+
+struct InstallGoogleFontTool;
+
+impl AgentTool for InstallGoogleFontTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "install_google_font".to_owned(),
+            category: "media".to_owned(),
+            description: "Google Fonts から指定フォントファミリを取得・保存し、字幕レンダラへ即時登録します（saved_paths 配列を返却）。".to_owned(),
+            safety_class: ToolSafetyClass::ExternalSideEffect,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["family"],
+                "properties": {
+                    "family": {
+                        "type": "string",
+                        "description": "導入する Google Fonts ファミリ名（例: \"Noto Sans JP\", \"Shippori Mincho\"）。"
+                    }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, _ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        let family = args["family"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "install_google_font: non-empty string `family` is required".to_owned()
+            })?;
+        if family.len() > 120 || family.chars().any(char::is_control) {
+            return Err("install_google_font: invalid `family` name".to_owned());
+        }
+        let downloaded =
+            crate::media::subtitle_renderer::install_google_font_for_subtitles(family)?;
+        let saved_paths: Vec<String> = downloaded
+            .saved_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        Ok(json!({
+            "family": downloaded.family,
+            "saved_paths": saved_paths,
+            "status": "installed",
+        }))
+    }
+}
+
+struct ReloadUserDownloadedFontsTool;
+
+impl AgentTool for ReloadUserDownloadedFontsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "reload_user_downloaded_fonts".to_owned(),
+            category: "media".to_owned(),
+            description: "アプリ専用ダウンロードフォントフォルダ内の TTF/OTF ファイルを再走査し、字幕レンダラへ再起動なしで即時反映します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        }
+    }
+
+    fn execute(&self, _args: &Value, _ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        let reloaded_count = crate::media::subtitle_renderer::reload_user_downloaded_fonts()?;
+        let fonts_dir = crate::media::google_fonts::user_downloaded_fonts_dir()
+            .map(|p| p.display().to_string());
+        Ok(json!({
+            "reloaded_count": reloaded_count,
+            "fonts_dir": fonts_dir,
+            "status": "reloaded",
+        }))
+    }
+}
+
+struct ListFolderFilesTool;
+
+impl AgentTool for ListFolderFilesTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "list_folder_files".to_owned(),
+            category: "filesystem".to_owned(),
+            description: "添付・許可フォルダ（AllowedFolderScope）内のファイル・サブディレクトリ一覧をシェルを起動せず安全に取得します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "走査する許可フォルダ内パス（省略時は先頭の許可フォルダ）。" },
+                    "glob": { "type": "string", "description": "ファイル名簡易グロブ（例: \"*.txt\", \"*.md\"）。" },
+                    "max_entries": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_list_folder_files(args, ctx)
+    }
+}
+
+struct ReadTextFileTool;
+
+impl AgentTool for ReadTextFileTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "read_text_file".to_owned(),
+            category: "filesystem".to_owned(),
+            description: "添付・許可フォルダ（AllowedFolderScope）内のテキストファイル（メモ・台本等、最大 64 KiB）を安全に読み取ります。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "読み取る許可フォルダ内のファイルパス。" },
+                    "max_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 65536 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_read_text_file(args, ctx)
+    }
+}
+
+struct RunShellCommandTool;
+
+impl AgentTool for RunShellCommandTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "run_shell_command".to_owned(),
+            category: "system".to_owned(),
+            description: "PowerShell または cmd コマンドを危険度分類・3 段階承認ゲート・環境変数隔離・出力機密マスク付きで実行します（フォルダ内テキスト閲覧には list_folder_files / read_text_file を優先してください）。".to_owned(),
+            safety_class: ToolSafetyClass::ExternalSideEffect,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["command"],
+                "properties": {
+                    "command": { "type": "string", "description": "実行するシェルコマンド文字列。" },
+                    "shell": { "type": "string", "enum": ["powershell", "cmd", "sh"], "default": "powershell" },
+                    "working_dir": { "type": "string", "description": "作業ディレクトリ（省略時はプロジェクト／許可フォルダ）。許可外は HighRisk 承認必須。" },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 120, "default": 30 }
+                }
+            }),
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        execute_run_shell_command(args, ctx)
     }
 }
 

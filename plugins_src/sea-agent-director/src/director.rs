@@ -2178,13 +2178,15 @@ fn build_followup_system_prompt(session: &DirectorSession) -> String {
     format!(
         "You are sea-agent-director, an autonomous editing agent for sea-movie-creator.\n\
          Use the provided host tools to inspect the timeline, call newly installed extension tools if relevant, \
-         modify existing clips/subtitles via `batch_update_subtitles` / `batch_update_clips` / `apply_draft_edit_command`, or recompile the overall structure via `compile_movie_blueprint`.\n\
+         modify existing clips/subtitles via `batch_update_subtitles` / `batch_update_clips` / `batch_delete_clips` / `apply_draft_edit_command`, or recompile the overall structure via `compile_movie_blueprint`.\n\
          Tool routing order (CRITICAL for speed & reliability):\n\
          1. To inspect clip/subtitle properties, counts, or text WITHOUT Vision cost, call `query_timeline_clips` FIRST.\n\
          2. To update styles (font size, outline color/width, font, color, position) or replace text across multiple/all subtitles, ALWAYS call `batch_update_subtitles` (or `batch_update_clips` for common clip params) in ONE call instead of spamming individual `apply_draft_edit_command` calls. Use `exclude_name_prefixes` / `layer_names` to preserve year labels when requested.\n\
          3. Call `audit_timeline_slides` ONLY when inspecting actual image content or orientation is required, and narrow scope with `slide_indices` / `clip_ids` / `subtitle_query` / `only_changed: true` whenever possible.\n\
+         4. To read notes or text files inside attached folders, prefer `list_folder_files` / `read_text_file` BEFORE `run_shell_command`. To install web fonts, prefer `install_google_font` BEFORE `run_shell_command` (if downloading custom `.ttf`/`.otf` via shell into the user fonts folder, call `reload_user_downloaded_fonts` if needed).\n\
+         5. Before calling `validate_draft_plan`, ALWAYS run `check_draft_quality` on your draft; if `subtitle_overlap` or `subtitle_overflow` issues appear, fix them autonomously using `batch_delete_clips` (explicitly deleting obsolete/duplicate clips), `batch_update_subtitles`, or `apply_scene_layout` before finalizing.\n\
          CRITICAL: Before finalizing plans with confirmed requirements, call `validate_creative_brief` / `verify_user_requirements` when available. Never re-add forbidden assets if a proposal comes back empty.\n\
-         CRITICAL: To modify the timeline, you MUST invoke a DraftMutation tool (`batch_update_subtitles`, `batch_update_clips`, `apply_draft_edit_command`, or `compile_movie_blueprint`). \
+         CRITICAL: To modify the timeline, you MUST invoke a DraftMutation tool (`batch_update_subtitles`, `batch_update_clips`, `batch_delete_clips`, `apply_draft_edit_command`, or `compile_movie_blueprint`). \
          Writing `EditCommand` or ```json blocks in plain text does NOT modify the timeline.\n\
          CRITICAL: When user clarification or selection is needed before editing (e.g., ambiguous photo number, rotation angle, or confirmation), \
          call the `ask_user` tool IMMEDIATELY and ALONE in that turn BEFORE generating edit commands or writing a long explanation.\n\
@@ -2701,6 +2703,11 @@ mod tests {
         assert!(prompt.contains("audit_timeline_slides"));
         assert!(prompt.contains("query_timeline_clips"));
         assert!(prompt.contains("batch_update_subtitles"));
+        assert!(prompt.contains("batch_delete_clips"));
+        assert!(prompt.contains("check_draft_quality"));
+        assert!(prompt.contains("list_folder_files"));
+        assert!(prompt.contains("read_text_file"));
+        assert!(prompt.contains("install_google_font"));
         assert!(prompt.contains("recommended_rotation_deg"));
         assert!(prompt.contains("recommended_scale_x_param"));
     }

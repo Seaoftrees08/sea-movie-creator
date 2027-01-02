@@ -20,6 +20,7 @@ pub mod quality_review;
 pub mod reference_style;
 pub mod session_store;
 pub mod settings;
+pub mod shell_tool;
 pub mod story_plan;
 pub mod style_pack;
 pub mod timeline_query;

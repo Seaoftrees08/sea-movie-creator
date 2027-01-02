@@ -107,18 +107,13 @@ impl AllowedFolderScope {
         &self.allowed_files
     }
 
-    /// 対象パスが許可ルート配下または個別許可ファイルに実在するか検証し、正規化済みパスを返す。
+    /// Windows 環境で許可外 UNC やデバイス/Verbatim 名前空間へ `is_dir()` / `canonicalize()` 前に
+    /// アクセスしてしまうアウトバウンド接続・NTLM 漏洩を防ぐ事前プレフィックス検証。
     ///
     /// # Errors
     ///
-    /// 対象が存在しない場合、または許可されたいずれのルート・ファイルにも含まれない場合。
-    pub fn validate_path(&self, target: &Path) -> Result<PathBuf, MediaInspectorError> {
-        if self.roots.is_empty() && self.allowed_files.is_empty() {
-            return Err(MediaInspectorError::AccessDenied(
-                target.display().to_string(),
-            ));
-        }
-        // Windows 環境で許可外 UNC やデバイス/Verbatim 名前空間へ fs::canonicalize 前にアクセスするのを防ぐ
+    /// 未許可の UNC パスまたはデバイス／Verbatim 名前空間パスだった場合。
+    pub(crate) fn ensure_safe_path_prefix(&self, target: &Path) -> Result<(), MediaInspectorError> {
         if let Some(Component::Prefix(prefix_comp)) = target.components().next() {
             match prefix_comp.kind() {
                 Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
@@ -144,6 +139,21 @@ impl AllowedFolderScope {
                 Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
             }
         }
+        Ok(())
+    }
+
+    /// 対象パスが許可ルート配下または個別許可ファイルに実在するか検証し、正規化済みパスを返す。
+    ///
+    /// # Errors
+    ///
+    /// 対象が存在しない場合、または許可されたいずれのルート・ファイルにも含まれない場合。
+    pub fn validate_path(&self, target: &Path) -> Result<PathBuf, MediaInspectorError> {
+        if self.roots.is_empty() && self.allowed_files.is_empty() {
+            return Err(MediaInspectorError::AccessDenied(
+                target.display().to_string(),
+            ));
+        }
+        self.ensure_safe_path_prefix(target)?;
         let canon = fs::canonicalize(target)
             .map_err(|_| MediaInspectorError::NotFound(target.display().to_string()))?;
         if self.roots.iter().any(|root| canon.starts_with(root))

@@ -68,6 +68,9 @@ fn startup_restores_last_selection_custom_models_and_runtime_settings()
             vision_contact_sheet_cols: 4,
             vision_contact_sheet_rows: 2,
             vision_contact_sheet_tile_px: 448,
+            shell_approval_mode:
+                sea_movie_creator::ai::provider::ShellExecutionApprovalMode::AlwaysAsk,
+            shell_timeout_secs: 60,
         });
     }
 
@@ -78,6 +81,11 @@ fn startup_restores_last_selection_custom_models_and_runtime_settings()
     assert_eq!(restarted.model_name, "deepseek/deepseek-r1");
     assert_eq!(restarted.thinking_level, AiThinkingLevel::High);
     assert_eq!(restarted.approval_mode, AiApprovalMode::Autopilot);
+    assert_eq!(
+        restarted.runtime_settings.shell_approval_mode,
+        sea_movie_creator::ai::provider::ShellExecutionApprovalMode::AlwaysAsk
+    );
+    assert_eq!(restarted.runtime_settings.shell_timeout_secs, 60);
     assert_eq!(
         restarted.selected_agent_id.as_deref(),
         Some("sea.agent.director")

@@ -2857,10 +2857,9 @@ impl AppController {
     ) {
         match kind {
             MediaExtensionKind::Image => {
-                if let Ok(buf) = crate::media::image_loader::load_image_file(path, Some(1920)) {
-                    self.frame_cache
-                        .insert(FrameCacheKey::new(asset_id.clone(), 0, 100), Arc::new(buf));
-                }
+                // 静止画のデコード・縮小は高解像度写真の大量読込・一括ドロップ時に UI スレッドを
+                // 長時間ブロックし、さらに FrameCache の LRU 上限から先頭フレームを追い出すため、
+                // 可視フレーム単位で `ensure_decoded_frames_for_playhead` によりオンデマンド読込する。
             }
             MediaExtensionKind::Audio => {
                 self.load_audio_into_mixer(asset_id, path);
@@ -2891,12 +2890,14 @@ impl AppController {
             if asset.status != AssetStatus::Available {
                 continue;
             }
+            let ext_kind = match asset.kind {
+                // 静止画は開いた直後の UI ブロッキングおよびキャッシュ追い出しを避けるため、
+                // ここでは事前読込せず `refresh_preview_now` 経由のオンデマンド読込に委ねる。
+                AssetKind::Image { .. } => continue,
+                AssetKind::Audio { .. } => MediaExtensionKind::Audio,
+                AssetKind::Video { .. } => MediaExtensionKind::Video,
+            };
             if let Some(real_path) = resolve_existing_asset_path(&asset.path, project_dir) {
-                let ext_kind = match asset.kind {
-                    AssetKind::Image { .. } => MediaExtensionKind::Image,
-                    AssetKind::Audio { .. } => MediaExtensionKind::Audio,
-                    AssetKind::Video { .. } => MediaExtensionKind::Video,
-                };
                 self.register_decoded_resources_for_asset(&asset.id, &real_path, ext_kind);
             }
         }
@@ -4712,6 +4713,88 @@ mod tests {
         controller.timeline_scroll_x_frames = 9999;
         controller.zoom_timeline(0.25);
         assert!(controller.timeline_scroll_x_frames <= controller.timeline_max_scroll_frames());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn open_project_loads_only_playhead_visible_images_lazily()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sea_controller_lazy_image_open_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir)?;
+
+        let img_a = temp_dir.join("early.png");
+        let img_b = temp_dir.join("late.png");
+        let project_path = temp_dir.join("lazy_open.smc.json");
+
+        let make_png = |path: &Path, rgba: [u8; 4]| -> Result<(), Box<dyn std::error::Error>> {
+            let mut img = image::RgbaImage::new(32, 32);
+            for px in img.pixels_mut() {
+                *px = image::Rgba(rgba);
+            }
+            img.save(path)?;
+            Ok(())
+        };
+        make_png(&img_a, [200, 40, 40, 255])?;
+        make_png(&img_b, [40, 200, 40, 255])?;
+
+        let mut controller = AppController::new();
+        let imported = controller.import_media_files_at_drop(
+            &[img_a.clone(), img_b.clone()],
+            None,
+            Some(FrameIndex::ZERO),
+        )?;
+        assert_eq!(imported.len(), 2);
+        let early_id = imported[0].clone();
+        let late_id = imported[1].clone();
+
+        // ドロップ直後も先頭フレーム可視の early のみキャッシュされ、非可視の late は未読込のまま
+        assert!(
+            controller
+                .frame_cache
+                .get(&FrameCacheKey::new(early_id.clone(), 0, 100))
+                .is_some()
+        );
+        assert!(
+            controller
+                .frame_cache
+                .get(&FrameCacheKey::new(late_id.clone(), 0, 100))
+                .is_none()
+        );
+
+        controller.save_project_file(&project_path)?;
+
+        let mut reopened = AppController::new();
+        reopened.open_project_file(&project_path)?;
+        assert!(!reopened.has_media_offline_at_playhead);
+        assert!(
+            reopened
+                .frame_cache
+                .get(&FrameCacheKey::new(early_id, 0, 100))
+                .is_some()
+        );
+        assert!(
+            reopened
+                .frame_cache
+                .get(&FrameCacheKey::new(late_id.clone(), 0, 100))
+                .is_none()
+        );
+
+        // 2 枚目のクリップ区間へシークするとオンデマンドでデコード・キャッシュされる
+        let late_start = reopened.document.layers[0].clips[1].timeline_start;
+        reopened.seek_to_frame(FrameIndex::new(late_start.get() + 5));
+        assert!(!reopened.has_media_offline_at_playhead);
+        assert!(
+            reopened
+                .frame_cache
+                .get(&FrameCacheKey::new(late_id, 0, 100))
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(())

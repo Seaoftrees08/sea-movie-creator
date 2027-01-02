@@ -129,6 +129,23 @@ pub fn install_google_font_for_subtitles(family: &str) -> Result<DownloadedGoogl
     Ok(downloaded)
 }
 
+/// `user_downloaded_fonts_dir()` 配下のローカル TTF/OTF ファイルを再走査して字幕レンダラへ登録する。
+///
+/// 任意配布サイトからシェル経由等でフォントファイルを配置した直後に再起動なしで反映させる用途。
+///
+/// # Errors
+///
+/// フォント保存ディレクトリの解決に失敗した場合。
+pub fn reload_user_downloaded_fonts() -> Result<usize, String> {
+    let dir = user_downloaded_fonts_dir()
+        .ok_or_else(|| "フォント保存ディレクトリを取得できませんでした".to_owned())?;
+    let loaded = match GLOBAL_SUBTITLE_RENDERER.lock() {
+        Ok(mut renderer) => renderer.reload_cached_fonts_from_dir(&dir),
+        Err(poisoned) => poisoned.into_inner().reload_cached_fonts_from_dir(&dir),
+    };
+    Ok(loaded)
+}
+
 /// `FontSystem` / `SwashCache` とラスタライズ済みキャッシュを保持する字幕レンダラ。
 pub struct SubtitleRenderer {
     font_system: FontSystem,
@@ -197,6 +214,18 @@ impl SubtitleRenderer {
         }
         self.cache.clear();
         self.order.clear();
+    }
+
+    /// 指定ディレクトリ配下の TTF/OTF ファイルを再読込し、新規追加ファミリを登録してキャッシュを破棄する。
+    pub fn reload_cached_fonts_from_dir(&mut self, dir: &std::path::Path) -> usize {
+        let loaded_families = load_cached_fonts_from_dir(&mut self.font_system, dir);
+        let count = loaded_families.len();
+        for fam in loaded_families {
+            self.cached_families.insert(fam);
+        }
+        self.cache.clear();
+        self.order.clear();
+        count
     }
 
     /// 字幕コンボボックス向けの利用可能フォント候補一覧を返す。

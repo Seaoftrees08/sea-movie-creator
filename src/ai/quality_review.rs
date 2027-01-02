@@ -681,10 +681,14 @@ pub fn check_draft_quality(
     } else {
         default_max_cps()
     };
-    let safe_left = -canvas_w * 0.5 + canvas_w * margin;
-    let safe_right = canvas_w * 0.5 - canvas_w * margin;
-    let safe_top = -canvas_h * 0.5 + canvas_h * margin;
-    let safe_bottom = canvas_h * 0.5 - canvas_h * margin;
+    let canvas_left = -canvas_w * 0.5;
+    let canvas_right = canvas_w * 0.5;
+    let canvas_top = -canvas_h * 0.5;
+    let canvas_bottom = canvas_h * 0.5;
+    let safe_left = canvas_left + canvas_w * margin;
+    let safe_right = canvas_right - canvas_w * margin;
+    let safe_top = canvas_top + canvas_h * margin;
+    let safe_bottom = canvas_bottom - canvas_h * margin;
     let max_wrap_px = doc.resolution.width.get().max(64);
 
     let mut visual_spans: Vec<(u64, u64)> = Vec::new();
@@ -910,15 +914,37 @@ pub fn check_draft_quality(
                         bottom,
                     };
 
-                    if box_rect.left < safe_left
+                    let outside_canvas = box_rect.left < canvas_left
+                        || box_rect.right > canvas_right
+                        || box_rect.top < canvas_top
+                        || box_rect.bottom > canvas_bottom;
+                    let outside_safe = box_rect.left < safe_left
                         || box_rect.right > safe_right
                         || box_rect.top < safe_top
-                        || box_rect.bottom > safe_bottom
-                    {
+                        || box_rect.bottom > safe_bottom;
+                    if outside_canvas {
                         issues.push(QualityIssue {
                             check_id: format!("subtitle_overflow:{}", clip.id),
                             category: QualityIssueCategory::SubtitleOverflow,
                             severity: QualitySeverity::Required,
+                            status: CheckStatus::Fail,
+                            target: Some(clip.id.as_str().to_owned()),
+                            frame: Some(start),
+                            expected: format!(
+                                "canvas [{canvas_left:.0}..{canvas_right:.0}] x [{canvas_top:.0}..{canvas_bottom:.0}]"
+                            ),
+                            actual: format!(
+                                "[{:.0}..{:.0}] x [{:.0}..{:.0}]",
+                                box_rect.left, box_rect.right, box_rect.top, box_rect.bottom
+                            ),
+                            message: "字幕が画面外にはみ出しています".to_owned(),
+                            suggested_action: "apply_scene_layout で位置・改行・サイズを調整してください".to_owned(),
+                        });
+                    } else if outside_safe {
+                        issues.push(QualityIssue {
+                            check_id: format!("subtitle_overflow:{}", clip.id),
+                            category: QualityIssueCategory::SubtitleOverflow,
+                            severity: QualitySeverity::Advisory,
                             status: CheckStatus::Fail,
                             target: Some(clip.id.as_str().to_owned()),
                             frame: Some(start),
@@ -929,8 +955,11 @@ pub fn check_draft_quality(
                                 "[{:.0}..{:.0}] x [{:.0}..{:.0}]",
                                 box_rect.left, box_rect.right, box_rect.top, box_rect.bottom
                             ),
-                            message: "字幕が画面の安全領域からはみ出しています".to_owned(),
-                            suggested_action: "apply_scene_layout で位置・改行・サイズを調整してください".to_owned(),
+                            message: format!(
+                                "字幕が安全マージン（{:.0}%）をわずかに超過しています（画面内）",
+                                margin * 100.0
+                            ),
+                            suggested_action: "必要に応じて apply_scene_layout や max_width_px で余白を広げてください".to_owned(),
                         });
                     }
                     subtitle_boxes.push(box_rect);
@@ -1992,6 +2021,65 @@ mod tests {
         assert_eq!(recovered.saved_path.as_deref(), Some(saved.as_str()));
         assert!(fs::metadata(&saved_path).map_err(|e| e.to_string())?.len() > 0);
         let _ = fs::remove_file(&saved_path);
+        Ok(())
+    }
+
+    #[test]
+    fn subtitle_overflow_distinguishes_safe_margin_advisory_from_canvas_required()
+    -> Result<(), String> {
+        use crate::media::visual_properties::VisualProperties;
+
+        let mut doc_margin = ProjectDocument::new("margin_only");
+        // 1920x1080: canvas_bottom = 540, safe_bottom = 475.2 (6% margin)
+        // y = 470, font 40px -> bottom ~ 505 (安全マージン超過だが画面内 => Advisory)
+        let mut margin_sub = SubtitleProperties::new("安全マージン内テスト");
+        margin_sub.font_size = AnimatedParameter::constant(40.0);
+        margin_sub.visual = VisualProperties {
+            y: AnimatedParameter::constant(470.0),
+            ..VisualProperties::default()
+        };
+        doc_margin.layers.push(crate::timeline::document::Layer {
+            id: LayerId::new("l_sub").map_err(|e| e.to_string())?,
+            name: "Subs".to_owned(),
+            visible: true,
+            muted: false,
+            locked: false,
+            clips: vec![Clip {
+                id: ClipId::new("c_margin").map_err(|e| e.to_string())?,
+                name: "MarginSub".to_owned(),
+                timeline_start: FrameIndex::new(0),
+                duration: FrameCount::new(90).map_err(|e| e.to_string())?,
+                effect_offset_frames: 0,
+                effect_duration_frames: None,
+                midpoints: Vec::new(),
+                kind: ClipKind::Subtitle(margin_sub),
+            }],
+        });
+        let options = QualityCheckOptions::default();
+        let margin_report = check_draft_quality(&doc_margin, None, None, 0, &options);
+        assert!(
+            margin_report.passed_required,
+            "margin-only overflow must be Advisory, got: {:?}",
+            margin_report.issues
+        );
+        assert!(margin_report.issues.iter().any(|i| {
+            i.category == QualityIssueCategory::SubtitleOverflow
+                && i.severity == QualitySeverity::Advisory
+                && i.check_id == "subtitle_overflow:c_margin"
+        }));
+
+        // y = 560 -> 画面外完全逸脱 => Required
+        let mut doc_outside = doc_margin.clone();
+        if let ClipKind::Subtitle(sub) = &mut doc_outside.layers[0].clips[0].kind {
+            sub.visual.y = AnimatedParameter::constant(560.0);
+        }
+        let outside_report = check_draft_quality(&doc_outside, None, None, 0, &options);
+        assert!(!outside_report.passed_required);
+        assert!(outside_report.issues.iter().any(|i| {
+            i.category == QualityIssueCategory::SubtitleOverflow
+                && i.severity == QualitySeverity::Required
+                && i.check_id == "subtitle_overflow:c_margin"
+        }));
         Ok(())
     }
 }

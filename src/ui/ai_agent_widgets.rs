@@ -9,8 +9,9 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Side, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Anchor, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
-    PathPromptOptions, SharedString, Styled as _, div, px,
+    Anchor, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, SharedString, StatefulInteractiveElement as _,
+    Styled as _, div, px,
 };
 
 use crate::ai::session_store::PendingAgentQuestionSnapshot;
@@ -326,15 +327,13 @@ pub(crate) fn render_ask_user_card(
     card.child(actions)
 }
 
-/// `Manual` モード時に外部副作用ツールの実行許可を求めるカードを描画する。
+/// 外部副作用ツール（およびシェル実行ツール）の実行許可を求めるカードを描画する。
 pub(crate) fn render_tool_approval_card(
     approval: &PendingAgentToolApproval,
     cx: &mut Context<SeaEditorWindow>,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let args_preview = serde_json::to_string_pretty(&approval.arguments).unwrap_or_default();
-
-    v_flex()
+    let mut card = v_flex()
         .w_full()
         .p_2()
         .gap_1p5()
@@ -352,46 +351,117 @@ pub(crate) fn render_tool_approval_card(
             div()
                 .text_color(theme.muted_foreground)
                 .child(approval.description.clone()),
-        )
-        .child(
+        );
+
+    if let Some(preview) = &approval.shell_preview {
+        card = card.child(render_shell_approval_details(preview, &theme));
+    } else {
+        let args_preview = serde_json::to_string_pretty(&approval.arguments).unwrap_or_default();
+        card = card.child(
             div()
                 .p_1()
                 .rounded_sm()
                 .bg(theme.background)
                 .text_color(theme.muted_foreground)
                 .child(args_preview.chars().take(240).collect::<String>()),
-        )
+        );
+    }
+
+    card.child(
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("ai-tool-allow")
+                    .primary()
+                    .small()
+                    .label(tr("ai.tool_approve"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Err(err) = this.controller.answer_agent_tool_approval(true, None) {
+                            this.controller.ai_chat.last_error = Some(err);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("ai-tool-deny")
+                    .ghost()
+                    .small()
+                    .label(tr("ai.tool_deny"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Err(err) = this.controller.answer_agent_tool_approval(
+                            false,
+                            Some("ユーザーが実行を拒否しました".to_owned()),
+                        ) {
+                            this.controller.ai_chat.last_error = Some(err);
+                        }
+                        cx.notify();
+                    })),
+            ),
+    )
+}
+
+fn render_shell_approval_details(
+    preview: &crate::ai::shell_tool::ShellApprovalPreview,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement {
+    let (badge_label, badge_bg) = match preview.risk_level.as_str() {
+        "high_risk" => ("高リスク (HighRisk)", gpui_kit::rgba(0xdc26_26ff)),
+        "moderate_mutation" => ("変更・通信あり (Moderate)", gpui_kit::rgba(0xd977_06ff)),
+        _ => ("読み取り専用 (ReadOnlySafe)", gpui_kit::rgba(0x0d94_88ff)),
+    };
+    // パディング攻撃を防ぐため 240 文字切り捨てを行わず、スクロール可能枠でコマンド全文を表示する
+    v_flex()
+        .w_full()
+        .gap_1()
         .child(
             h_flex()
-                .gap_2()
+                .items_center()
+                .gap_1p5()
+                .flex_wrap()
                 .child(
-                    Button::new("ai-tool-allow")
-                        .primary()
-                        .small()
-                        .label(tr("ai.tool_approve"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(err) = this.controller.answer_agent_tool_approval(true, None)
-                            {
-                                this.controller.ai_chat.last_error = Some(err);
-                            }
-                            cx.notify();
-                        })),
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(badge_bg)
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(gpui_kit::rgba(0xffff_ffff))
+                        .child(badge_label),
                 )
                 .child(
-                    Button::new("ai-tool-deny")
-                        .ghost()
-                        .small()
-                        .label(tr("ai.tool_deny"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(err) = this.controller.answer_agent_tool_approval(
-                                false,
-                                Some("ユーザーが実行を拒否しました".to_owned()),
-                            ) {
-                                this.controller.ai_chat.last_error = Some(err);
-                            }
-                            cx.notify();
-                        })),
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("シェル: {}", preview.shell)),
                 ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("作業フォルダ: {}", preview.working_dir)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("推定影響: {}", preview.estimated_impact)),
+        )
+        .child(
+            div()
+                .id("ai-shell-command-full-scroll")
+                .w_full()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .p_1p5()
+                .rounded_sm()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(preview.command_full.clone()),
         )
 }
 

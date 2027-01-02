@@ -596,7 +596,7 @@ fn append_scheduled_cards_commands(
                     layers.sub,
                     font_family,
                     style,
-                    canvas_size.1,
+                    canvas_size,
                     commands,
                     &mut counts,
                 )?;
@@ -633,10 +633,11 @@ fn append_title_card_command(
     sub_layer: &str,
     font_family: &str,
     style: MovieStylePreset,
-    canvas_h: f64,
+    canvas_size: (f64, f64),
     commands: &mut Vec<EditCommand>,
     counts: &mut ScheduledCardCounts,
 ) -> Result<(), BlueprintError> {
+    let (canvas_w, canvas_h) = canvas_size;
     let full_text = match &title.subtitle {
         Some(sub) if !sub.trim().is_empty() => {
             format!("{}\n{}", title.title.trim(), sub.trim())
@@ -652,6 +653,7 @@ fn append_title_card_command(
         &full_text,
         font_family,
         style,
+        canvas_w,
         canvas_h,
         (sub_dur.get(), card.fade_in_frames, card.fade_out_frames),
     );
@@ -745,8 +747,14 @@ fn append_slide_card_commands(
     {
         let (sub_start, sub_dur) = compute_subtitle_window(card);
         if let Ok(sub_dur_fc) = FrameCount::new(sub_dur) {
-            let sub_props =
-                build_slide_subtitle_props(sub_raw, font_family, style, canvas_h, sub_dur_fc.get());
+            let sub_props = build_slide_subtitle_props(
+                sub_raw,
+                font_family,
+                style,
+                canvas_w,
+                canvas_h,
+                sub_dur_fc.get(),
+            );
             commands.push(EditCommand::AddClip {
                 temp_id: None,
                 id: None,
@@ -1043,10 +1051,21 @@ fn compute_subtitle_window(card: &ScheduledCard<'_>) -> (u64, u64) {
     (start, available.max(1))
 }
 
+/// 構成コンパイラが生成する初期字幕の安全折り返し幅（キャンバス幅の 86%）を算出する。
+///
+/// 既存の `effective_subtitle_wrap_width` の `None` 既定幅は後方互換のため変更せず、
+/// `blueprint.rs` 生成時のみ明示的に安全幅を設定することで `+10px` 拡大時の過剰ブロックを防ぐ。
+fn compute_blueprint_subtitle_max_width(canvas_w: f64) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let w = (canvas_w * 0.86).round().clamp(64.0, 4096.0) as u32;
+    w
+}
+
 fn build_title_subtitle_props(
     text: &str,
     font_family: &str,
     style: MovieStylePreset,
+    canvas_w: f64,
     canvas_h: f64,
     fade_window: (u64, u64, u64),
 ) -> SubtitleProperties {
@@ -1058,7 +1077,7 @@ fn build_title_subtitle_props(
         text_color: style.text_color(),
         outline_color: MovieStylePreset::outline_color(),
         outline_width: 3.0,
-        max_width_px: None,
+        max_width_px: Some(compute_blueprint_subtitle_max_width(canvas_w)),
         alignment: TextAlignment::Center,
         visual: VisualProperties {
             opacity: build_fade_opacity(dur, fade_in, fade_out, 1.0),
@@ -1071,6 +1090,7 @@ fn build_slide_subtitle_props(
     text: &str,
     font_family: &str,
     style: MovieStylePreset,
+    canvas_w: f64,
     canvas_h: f64,
     dur: u64,
 ) -> SubtitleProperties {
@@ -1082,10 +1102,10 @@ fn build_slide_subtitle_props(
         text_color: style.text_color(),
         outline_color: MovieStylePreset::outline_color(),
         outline_width: 2.5,
-        max_width_px: None,
+        max_width_px: Some(compute_blueprint_subtitle_max_width(canvas_w)),
         alignment: TextAlignment::Center,
         visual: VisualProperties {
-            y: AnimatedParameter::constant(canvas_h * 0.36),
+            y: AnimatedParameter::constant(canvas_h * 0.34),
             opacity: build_fade_opacity(dur, fade, fade, 1.0),
             ..VisualProperties::default()
         },
@@ -1470,6 +1490,88 @@ mod tests {
         }
         let res = compile_blueprint_to_edit_command(&doc, &extreme_vals, Some(&scope))?;
         assert_eq!(res.summary.total_frames, 10_800);
+        Ok(())
+    }
+
+    #[test]
+    fn blueprint_subtitles_set_safe_max_width_and_tolerate_plus_10px_enlargement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut title = build_title_subtitle_props(
+            "春の家族旅行ハイライト\n思い出のダイジェスト",
+            "sans-serif",
+            MovieStylePreset::ModernClean,
+            1920.0,
+            1080.0,
+            (90, 12, 12),
+        );
+        let mut slide = build_slide_subtitle_props(
+            "みんなで笑顔で撮った記念の一枚です。とても良い天気でした。",
+            "sans-serif",
+            MovieStylePreset::ModernClean,
+            1920.0,
+            1080.0,
+            120,
+        );
+        assert_eq!(title.max_width_px, Some(1651));
+        assert_eq!(slide.max_width_px, Some(1651));
+        assert!(matches!(
+            title.visual.y,
+            AnimatedParameter::Constant { value } if value.abs() < 1e-6
+        ));
+        assert!(matches!(
+            slide.visual.y,
+            AnimatedParameter::Constant { value } if (value - 1080.0 * 0.34).abs() < 1e-6
+        ));
+
+        // +10px 拡大しても画面外完全逸脱（Required）にならないことを検証
+        if let AnimatedParameter::Constant { value } = &mut title.font_size {
+            *value += 10.0;
+        }
+        if let AnimatedParameter::Constant { value } = &mut slide.font_size {
+            *value += 10.0;
+        }
+        let mut doc = ProjectDocument::new("bp_sub_safe");
+        doc.layers.push(crate::timeline::document::Layer {
+            id: crate::core::ids::LayerId::new("l_sub")?,
+            name: "Subtitles".to_owned(),
+            visible: true,
+            muted: false,
+            locked: false,
+            clips: vec![
+                crate::timeline::document::Clip {
+                    id: crate::core::ids::ClipId::new("c_title")?,
+                    name: "Opening".to_owned(),
+                    timeline_start: FrameIndex::new(0),
+                    duration: FrameCount::new(90)?,
+                    effect_offset_frames: 0,
+                    effect_duration_frames: None,
+                    midpoints: Vec::new(),
+                    kind: crate::timeline::document::ClipKind::Subtitle(title),
+                },
+                crate::timeline::document::Clip {
+                    id: crate::core::ids::ClipId::new("c_slide")?,
+                    name: "Sub #1".to_owned(),
+                    timeline_start: FrameIndex::new(100),
+                    duration: FrameCount::new(120)?,
+                    effect_offset_frames: 0,
+                    effect_duration_frames: None,
+                    midpoints: Vec::new(),
+                    kind: crate::timeline::document::ClipKind::Subtitle(slide),
+                },
+            ],
+        });
+        let report = crate::ai::quality_review::check_draft_quality(
+            &doc,
+            None,
+            None,
+            0,
+            &crate::ai::quality_review::QualityCheckOptions::default(),
+        );
+        assert!(
+            report.passed_required,
+            "expected no Required overflow after +10px enlargement, got: {:?}",
+            report.issues
+        );
         Ok(())
     }
 }
