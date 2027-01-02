@@ -110,6 +110,7 @@ flowchart LR
 - **`sea-agent-director`**: `build_followup_system_prompt` に以下を明記する。
   - 編集完了前に `check_draft_quality` を呼び出し、`subtitle_overlap` / `subtitle_overflow` が出た場合は `batch_delete_clips`・`batch_update_subtitles`・`apply_scene_layout` で自律修正してから `validate_draft_plan` を通す。
   - 字幕拡大や再構成で不要になった古い重複クリップは明示的に削除する。
+  - 添付フォルダ内のメモ・テキスト参照は `run_shell_command` より先に `list_folder_files` / `read_text_file` を、Web フォント導入は `install_google_font` を優先使用する。
 
 ### Part C: 許可フォルダ読み取りツール＆シェル実行ツール (`run_shell_command`) と 3 段階承認マトリクス
 
@@ -240,7 +241,7 @@ pub struct ShellApprovalPreview {
 
 ## 6. エラーハンドリング・エッジケース
 
-- **空フィルタによる全削除事故の防止（`batch_delete_clips`）**: `filter` 未指定、または `filter` 内のすべての絞り込み条件（`clip_ids` / `layer_ids` / `layer_names` / `include_name_prefixes` / `exclude_name_prefixes` / `time_range_frames` / `kinds`）が空の場合はタイムライン全削除を防ぐためエラーで拒否する。
+- **空フィルタによる全削除事故の防止（`batch_delete_clips`）**: `filter` 未指定、または `filter` 内の**肯定的な絞り込み条件**（`clip_ids` / `layer_ids` / `layer_names` / `include_name_prefixes` / `time_range_frames` / `kinds`）が 1 つも指定されていない場合（`exclude_name_prefixes` のみの指定を含む）は、タイムライン全体の誤削除を防ぐためエラーで拒否する。
 - **シェル未導入 / 起動失敗**: Windows では `pwsh` → `powershell.exe`（いずれも `-NoProfile -NonInteractive` 必須）、cmd は `cmd.exe`。非 Windows 環境では利用可能なシェル判定を行い明確なエラーメッセージを返す。
 - **タイムアウト**: 指定秒数超過時は子プロセスを強制終了（`kill` + `wait`）し、`timed_out: true` とそこまでの出力（`redact_sensitive_text` 済み）を返す。
 - **大量出力**: `stdout` / `stderr` を各 `64 KiB` で打ち切り、UTF-8 境界を維持して `truncated: true` を立て、機密マスク後に返却する。
@@ -256,7 +257,7 @@ pub struct ShellApprovalPreview {
   - `build_title_subtitle_props`（Y=`0.0` 維持）および `build_slide_subtitle_props` 双方の初期字幕が `max_width_px` を持ち、`+10px` 拡大でも `Required` ブロックされないこと。
   - 中心原点画面矩形外の逸脱のみ `QualitySeverity::Required`、安全マージン 6% 内超過は `QualitySeverity::Advisory` になること。
 - `src/ai/bulk_edit.rs`:
-  - `batch_delete_clips` の空フィルタ拒否、`exclude_name_prefixes` 除外、`time_range_frames` 範囲一致、`dry_run: true` で `DraftSandbox` 無変更、保護クリップ・ロックレイヤーのスキップ検証。
+  - `batch_delete_clips` の空フィルタおよび `exclude_name_prefixes` 単体指定拒否（`kinds` 等との併用時は許可）、`exclude_name_prefixes` 除外、`time_range_frames` 範囲一致、`dry_run: true` で `DraftSandbox` 無変更、保護クリップ・ロックレイヤーのスキップ検証。
 - `src/ai/toolbox.rs`:
   - `install_google_font` 出力 JSON の `saved_paths` 配列スキーマ検証。
   - `list_folder_files` / `read_text_file` の `AllowedFolderScope` 外拒否・サイズ上限切り詰め検証。
