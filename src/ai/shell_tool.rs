@@ -560,9 +560,9 @@ fn is_strict_read_only_safe(command: &str, shell: ShellKind) -> bool {
         if !is_allowed_read_only_stage(shell, idx, &cmd_lower) {
             return false;
         }
-        // 引数側のパス境界検証: `working_dir` 外へ脱出する絶対パス・ルート相対パスを拒否
+        // 引数側のパス境界・コマンド固有の書き込みオプション検証（Fail-Closed）
         for arg in tokens {
-            if !is_safe_read_only_arg(shell, arg) {
+            if !is_safe_read_only_arg(shell, &cmd_lower, arg) {
                 return false;
             }
         }
@@ -571,7 +571,7 @@ fn is_strict_read_only_safe(command: &str, shell: ShellKind) -> bool {
     true
 }
 
-fn is_safe_read_only_arg(shell: ShellKind, raw_arg: &str) -> bool {
+fn is_safe_read_only_arg(shell: ShellKind, cmd_lower: &str, raw_arg: &str) -> bool {
     let trimmed = raw_arg.trim_matches('"').trim_matches('\'');
     if trimmed.is_empty() {
         return true;
@@ -580,16 +580,59 @@ fn is_safe_read_only_arg(shell: ShellKind, raw_arg: &str) -> bool {
     if trimmed.starts_with('\\') {
         return false;
     }
-    // `/` 始まりは POSIX 絶対パスまたは cmd スイッチ。cmd の安全な読み取り専用スイッチのみ許可する。
+    // オプション結合の絶対パスを遮断: `--opt=/path` / `--opt=\path` および `-f/path` / `-f\path`
+    if let Some((_, rhs)) = trimmed.split_once('=') {
+        let rhs_trimmed = rhs.trim_matches('"').trim_matches('\'');
+        if rhs_trimmed.starts_with('/') || rhs_trimmed.starts_with('\\') {
+            return false;
+        }
+    }
+    if trimmed.starts_with('-') && (trimmed.contains('/') || trimmed.contains('\\')) {
+        return false;
+    }
+    // `/` 始まりは POSIX 絶対パスまたは cmd スイッチ。cmd のコマンド別読み取り専用スイッチのみ許可する。
     if trimmed.starts_with('/') {
-        return matches!(shell, ShellKind::Cmd) && is_safe_cmd_slash_switch(trimmed);
+        return matches!(shell, ShellKind::Cmd) && is_safe_cmd_slash_switch(cmd_lower, trimmed);
+    }
+
+    // POSIX `sh` パイプ後段でのファイル書き込みオプション・出力ファイル引数を遮断
+    if matches!(shell, ShellKind::Sh) {
+        let lower = trimmed.to_ascii_lowercase();
+        if cmd_lower == "sort" {
+            // `sort -o` / `-o...` / `-uo`（結合短オプション）/ `--output` / `--output=...` / `-T` 等を拒否
+            let is_short_output_flag =
+                lower.starts_with('-') && !lower.starts_with("--") && lower.contains('o');
+            let is_long_output_flag = lower == "--output"
+                || lower.starts_with("--output=")
+                || lower == "--temporary-directory"
+                || lower.starts_with("--temporary-directory=")
+                || lower == "--files0-from"
+                || lower.starts_with("--files0-from=");
+            if is_short_output_flag
+                || is_long_output_flag
+                || trimmed == "-T"
+                || trimmed.starts_with("-T")
+            {
+                return false;
+            }
+        } else if cmd_lower == "uniq" {
+            // `uniq` は非オプション引数（入出力ファイル指定、`-` 含む）を一切許可せず純粋フラグのみ許可
+            if !trimmed.starts_with('-') || trimmed == "-" {
+                return false;
+            }
+        }
     }
     true
 }
 
-fn is_safe_cmd_slash_switch(token: &str) -> bool {
+fn is_safe_cmd_slash_switch(cmd_lower: &str, token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    // `/o` 系（並び順指定）は `dir` 専用とし、`sort /o <outputfile>` でのファイル上書きを確実に拒否する
+    if matches!(lower.as_str(), "/o" | "/on" | "/od" | "/os" | "/oe") {
+        return cmd_lower == "dir";
+    }
     matches!(
-        token.to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "/b" | "/w"
             | "/i"
             | "/n"
@@ -599,11 +642,6 @@ fn is_safe_cmd_slash_switch(token: &str) -> bool {
             | "/r"
             | "/m"
             | "/a"
-            | "/o"
-            | "/on"
-            | "/od"
-            | "/os"
-            | "/oe"
             | "/ad"
             | "/a-d"
             | "/p"
@@ -1665,6 +1703,20 @@ mod tests {
             ("cat ~/.ssh/id_rsa", ShellKind::Sh),
             ("cat ../secret.txt", ShellKind::Sh),
             ("cat $(echo notes.txt)", ShellKind::Sh),
+            // パイプ後段 sort / uniq のファイル出力オプション・出力引数
+            ("type notes.txt | sort /o out.txt", ShellKind::Cmd),
+            ("cat notes.txt | sort -o out.txt", ShellKind::Sh),
+            ("cat notes.txt | sort -uo out.txt", ShellKind::Sh),
+            ("cat notes.txt | sort --output=out.txt", ShellKind::Sh),
+            ("cat notes.txt | uniq - out.txt", ShellKind::Sh),
+            ("cat notes.txt | uniq in.txt out.txt", ShellKind::Sh),
+            // オプション結合の絶対パス指定
+            ("grep -f/home/user/.env notes.txt", ShellKind::Sh),
+            ("cat --file=/home/user/.env", ShellKind::Sh),
+            (
+                "Get-Content --file=\\Windows\\win.ini",
+                ShellKind::Powershell,
+            ),
         ];
 
         for (cmd, shell) in rejected_cases {
@@ -1676,10 +1728,27 @@ mod tests {
             );
         }
 
-        // 許可フォルダ内の純粋な相対パス読み取り専用コマンドは引き続き ReadOnlySafe
+        // 許可フォルダ内の純粋な相対パス・安全な読み取りパイプは引き続き ReadOnlySafe
         assert_eq!(
             classify_shell_command(
                 "cat notes.txt | head -n 20",
+                ShellKind::Sh,
+                true,
+                &protected
+            ),
+            ShellCommandRisk::ReadOnlySafe
+        );
+        assert_eq!(
+            classify_shell_command("dir /o", ShellKind::Cmd, true, &protected),
+            ShellCommandRisk::ReadOnlySafe
+        );
+        assert_eq!(
+            classify_shell_command("type notes.txt | sort", ShellKind::Cmd, true, &protected),
+            ShellCommandRisk::ReadOnlySafe
+        );
+        assert_eq!(
+            classify_shell_command(
+                "cat notes.txt | sort -u | uniq -c",
                 ShellKind::Sh,
                 true,
                 &protected
