@@ -450,14 +450,20 @@ impl ExportCompositor {
         out_height: u32,
     ) -> VideoFrameBuffer {
         match self {
-            Self::Gpu(gpu) => {
-                if let Ok(frame) = gpu.render_scene_to_bgra8(scene, out_width, out_height) {
-                    return frame;
+            Self::Gpu(gpu) => match gpu.render_scene_to_bgra8(scene, out_width, out_height) {
+                Ok(frame) => frame,
+                Err(gpu_err) => {
+                    crate::core::logging::log_warn(
+                        "export::compositor",
+                        &format!(
+                            "GPU compositor failed ({gpu_err}); falling back to CPU compositor"
+                        ),
+                    );
+                    // GPU 合成が失敗した場合は以後 CPU 合成へフォールバックして書き出し完遂を優先する
+                    *self = Self::Cpu;
+                    render_scene_cpu_bgra8(scene, out_width, out_height)
                 }
-                // GPU 合成が失敗した場合は以後 CPU 合成へフォールバックして書き出し完遂を優先する
-                *self = Self::Cpu;
-                render_scene_cpu_bgra8(scene, out_width, out_height)
-            }
+            },
             Self::Cpu => render_scene_cpu_bgra8(scene, out_width, out_height),
         }
     }
@@ -532,6 +538,7 @@ impl PluginChildSession {
             use std::io::BufRead as _;
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
+                crate::core::logging::log_warn("export::plugin_stderr", &line);
                 if let Ok(mut guard) = stderr_buf.lock() {
                     if guard.len() >= 24 {
                         guard.remove(0);
@@ -932,6 +939,20 @@ pub fn run_export_job(
         sources.set_max_image_edge(Some(export_max_edge));
     }
     sources.preload_document_assets(doc, request.sample_rate);
+    crate::core::logging::log_info(
+        "export::runner",
+        &format!(
+            "starting export job (plugin={}, preset={}, size={}x{}, frames={}..{} ({total_frames}f), max_image_edge={:?}, output={})",
+            request.plugin_id,
+            request.preset_id,
+            request.width,
+            request.height,
+            request.start_frame.get(),
+            request.end_frame.get(),
+            sources.max_image_edge,
+            request.output_path.display()
+        ),
+    );
     if let Some(parent) = request.output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -967,12 +988,39 @@ pub fn run_export_job(
         started,
     };
     let result = stream_timeline_to_plugin(&mut ctx, &mut on_progress);
+    finalize_export_job_result(
+        result,
+        session,
+        request,
+        total_frames,
+        started,
+        &mut on_progress,
+    )
+}
 
+fn finalize_export_job_result(
+    result: Result<ExportOutcome, ExportError>,
+    session: PluginChildSession,
+    request: &ExportJobRequest,
+    total_frames: u64,
+    started: Instant,
+    on_progress: &mut impl FnMut(&ExportProgress),
+) -> Result<ExportOutcome, ExportError> {
     match result {
         Ok(outcome) => {
             session.shutdown(false)?;
+            crate::core::logging::log_info(
+                "export::runner",
+                &format!(
+                    "export completed (frames={}, size_bytes={}, elapsed_ms={}, output={})",
+                    outcome.frames_encoded,
+                    outcome.file_size_bytes,
+                    started.elapsed().as_millis(),
+                    outcome.output_path.display()
+                ),
+            );
             emit_progress(
-                &mut on_progress,
+                on_progress,
                 ExportPhase::Completed,
                 total_frames,
                 total_frames,
@@ -983,6 +1031,17 @@ pub fn run_export_job(
         }
         Err(err) => {
             let is_cancelled = matches!(err, ExportError::Cancelled);
+            if is_cancelled {
+                crate::core::logging::log_warn(
+                    "export::runner",
+                    &format!(
+                        "export cancelled after {} ms",
+                        started.elapsed().as_millis()
+                    ),
+                );
+            } else {
+                crate::core::logging::log_error("export::runner", &format!("export failed: {err}"));
+            }
             let _ = session.shutdown(is_cancelled);
             if request.output_path.exists() {
                 let _ = fs::remove_file(&request.output_path);
@@ -993,7 +1052,7 @@ pub fn run_export_job(
                 ExportPhase::Failed
             };
             emit_progress(
-                &mut on_progress,
+                on_progress,
                 phase,
                 0,
                 total_frames,
@@ -1127,13 +1186,24 @@ fn stream_timeline_to_plugin(
             flush_audio_until(ctx, &mut audio_state, next_target.min(audio_end_target))?;
         }
 
+        let completed = offset.saturating_add(1);
+        let milestone_step = (total_frames / 10).max(1);
+        if completed % milestone_step == 0 || completed == total_frames {
+            crate::core::logging::log_info(
+                "export::runner",
+                &format!(
+                    "export progress {completed}/{total_frames} frames (elapsed_ms={})",
+                    ctx.started.elapsed().as_millis()
+                ),
+            );
+        }
         emit_progress(
             on_progress,
             ExportPhase::Encoding,
-            offset.saturating_add(1),
+            completed,
             total_frames,
             ctx.started,
-            &format!("フレーム {}/{total_frames} エンコード中...", offset + 1),
+            &format!("フレーム {completed}/{total_frames} エンコード中..."),
         );
     }
 
@@ -1248,9 +1318,9 @@ pub fn spawn_export_job(
                     .lock()
                     .map_or_else(|_| "不明".to_owned(), |s| s.clone());
                 let detail = extract_panic_message(payload.as_ref());
-                Err(format!(
-                    "書き出し中に内部エラーが発生しました ({stage}): {detail}"
-                ))
+                let err_msg = format!("書き出し中に内部エラーが発生しました ({stage}): {detail}");
+                crate::core::logging::log_error("export::runner", &err_msg);
+                Err(err_msg)
             }
         };
         let _ = result_tx.send(res);

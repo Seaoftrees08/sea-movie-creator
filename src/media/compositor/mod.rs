@@ -639,12 +639,26 @@ impl WgpuCompositor {
         let last_gpu_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let err_slot = Arc::clone(&last_gpu_error);
         device.on_uncaptured_error(Arc::new(move |err| {
+            crate::core::logging::log_error(
+                "media::compositor",
+                &format!("wgpu uncaptured error: {err}"),
+            );
             if let Ok(mut guard) = err_slot.lock()
                 && guard.is_none()
             {
                 *guard = Some(err.to_string());
             }
         }));
+        let adapter_info = adapter.get_info();
+        crate::core::logging::log_info(
+            "media::compositor",
+            &format!(
+                "initialized wgpu compositor (adapter={}, backend={:?}, max_texture_dimension_2d={})",
+                adapter_info.name,
+                adapter_info.backend,
+                device.limits().max_texture_dimension_2d
+            ),
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sea_layer_composite_shader"),
@@ -720,9 +734,11 @@ impl WgpuCompositor {
         }
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
         if proj_w > max_dim || proj_h > max_dim || ow > max_dim || oh > max_dim {
-            return Err(CompositorError::DeviceCreation(format!(
+            let msg = format!(
                 "render target ({proj_w}x{proj_h} -> {ow}x{oh}) exceeds GPU max_texture_dimension_2d ({max_dim})"
-            )));
+            );
+            crate::core::logging::log_warn("media::compositor", &msg);
+            return Err(CompositorError::DeviceCreation(msg));
         }
 
         let targets = self

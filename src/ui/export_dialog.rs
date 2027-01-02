@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Side, Sizable as _, h_flex, v_flex};
@@ -1375,14 +1376,7 @@ fn render_progress_and_actions(
         );
     }
     if let Some(err) = &state.last_error {
-        section = section.child(
-            div()
-                .p_2()
-                .rounded(px(4.))
-                .bg(rgba(0x6e20_20ff))
-                .text_xs()
-                .child(format!("エラー: {err}")),
-        );
+        section = section.child(render_export_error_banner(err, cx));
     }
     if let Some(done) = &state.last_completed {
         section = section.child(
@@ -1431,6 +1425,47 @@ fn render_progress_and_actions(
     }
     action_row = action_row.child(start_btn);
     section.child(action_row)
+}
+
+fn render_export_error_banner(err: &str, cx: &mut Context<SeaEditorWindow>) -> Div {
+    let recent = crate::core::logging::recent_logs_text();
+    let diag_copy = if recent.is_empty() {
+        format!("Error: {err}")
+    } else {
+        format!("Error: {err}\n\n--- Recent Diagnostic Logs ---\n{recent}")
+    };
+    v_flex()
+        .gap_2()
+        .p_2()
+        .rounded(px(4.))
+        .bg(rgba(0x6e20_20ff))
+        .text_xs()
+        .child(div().child(format!("エラー: {err}")))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .justify_end()
+                .child(
+                    Clipboard::new("exp-error-copy")
+                        .value(diag_copy)
+                        .tooltip(tr("export.copy_diagnostic_log")),
+                )
+                .child(
+                    Button::new("exp-open-logs")
+                        .outline()
+                        .small()
+                        .label(tr("export.open_log_folder"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let status = match crate::core::logging::open_log_dir_in_os() {
+                                Ok(dir) => format!("ログフォルダを開きました: {}", dir.display()),
+                                Err(msg) => msg,
+                            };
+                            this.controller.status_message = status;
+                            cx.notify();
+                        })),
+                ),
+        )
 }
 
 #[cfg(test)]

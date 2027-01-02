@@ -146,6 +146,15 @@ impl GpuTexturePool {
 
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let clamped = clamp_buffer_for_gpu_texture(buffer, max_dim);
+        if let Some(resized) = &clamped {
+            crate::core::logging::log_info(
+                "media::texture_pool",
+                &format!(
+                    "clamped oversized texture {}x{} -> {}x{} (gpu max_dim={max_dim})",
+                    buffer.width, buffer.height, resized.width, resized.height
+                ),
+            );
+        }
         // レイアウト計算は元アセット論理解像度で行うため、アップロード解像度を制限しても構図は維持される
         let active_buf = clamped.as_ref().unwrap_or(buffer);
 
