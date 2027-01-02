@@ -59,7 +59,7 @@ module_name_repetitions = "allow"
 
 [package]
 name = "sea-movie-creator"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 description = "AI-native lightweight movie editor built with Rust"

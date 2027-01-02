@@ -2520,7 +2520,7 @@ mod tests {
     fn all_builtin_tool_schemas_have_valid_root_defs_and_no_dangling_refs() {
         let registry = HostToolRegistry::with_builtin_tools();
         let descriptors = registry.list_descriptors();
-        assert!(!descriptors.is_empty());
+        assert_ne!(descriptors.len(), 0);
 
         for desc in descriptors {
             let mut nested_defs = Vec::new();
