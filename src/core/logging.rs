@@ -107,14 +107,46 @@ pub fn default_log_dir() -> Option<PathBuf> {
     resolve_log_dir_from(env_override.as_deref(), exe_dir, cwd.as_deref())
 }
 
+thread_local! {
+    static IN_LOGGER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ReentrancyGuard;
+
+impl ReentrancyGuard {
+    fn try_enter() -> Option<Self> {
+        IN_LOGGER.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        IN_LOGGER.with(|flag| flag.set(false));
+    }
+}
+
+fn with_global_logger<R>(f: impl FnOnce(&mut DiagnosticLogger) -> R) -> Option<R> {
+    let _reentry = ReentrancyGuard::try_enter()?;
+    let mutex = LOGGER.get()?;
+    // DiagnosticLogger は単純なリングとフラグのみのため、毒化後も安全に回復してログ継続する
+    let mut guard = mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(f(&mut guard))
+}
+
 /// 現在有効なログ保存ディレクトリを返す。
 #[must_use]
 pub fn active_log_dir() -> Option<PathBuf> {
-    if let Some(mutex) = LOGGER.get()
-        && let Ok(guard) = mutex.try_lock()
-        && guard.log_dir.is_some()
-    {
-        return guard.log_dir.clone();
+    if let Some(dir) = with_global_logger(|guard| guard.log_dir.clone()).flatten() {
+        return Some(dir);
     }
     default_log_dir()
 }
@@ -245,8 +277,13 @@ fn redact_after_marker_ci(input: &str, marker_lower: &str, is_delim: fn(char) ->
 }
 
 fn redact_known_key_prefixes(input: &str) -> String {
+    // (prefix, min_body_len, allow_underscore_or_hyphen)
+    // hf_ は通常のスネークケース識別子への誤爆を避けるため英数字限定かつ長めを要求する
+    const KEY_PREFIX_RULES: &[(&str, usize, bool)] =
+        &[("AIza", 12, true), ("sk-", 12, true), ("hf_", 20, false)];
+
     let mut out = input.to_owned();
-    for prefix in ["AIza", "sk-"] {
+    for &(prefix, min_body_len, allow_sep) in KEY_PREFIX_RULES {
         let mut rebuilt = String::with_capacity(out.len());
         let mut cursor = 0;
         while let Some(rel) = out[cursor..].find(prefix) {
@@ -255,14 +292,15 @@ fn redact_known_key_prefixes(input: &str) -> String {
             let mut body_len = 0_usize;
             let mut end = body_start;
             for (offset, ch) in out[body_start..].char_indices() {
-                if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+                let valid = ch.is_ascii_alphanumeric() || (allow_sep && matches!(ch, '_' | '-'));
+                if valid {
                     body_len += 1;
                     end = body_start + offset + ch.len_utf8();
                 } else {
                     break;
                 }
             }
-            if body_len >= 12 {
+            if body_len >= min_body_len {
                 rebuilt.push_str(&out[cursor..start]);
                 rebuilt.push_str(REDACTED);
                 cursor = end;
@@ -285,11 +323,11 @@ fn sanitize_and_truncate_line(input: &str, max_bytes: usize) -> String {
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     let _ = chars.next();
-                    clean.push_str(" \\n ");
                 }
+                clean.push_str(" \\n ");
             }
             '\n' => clean.push_str(" \\n "),
-            c if (c as u32) < 0x20 => clean.push(' '),
+            c if (c as u32) < 0x20 || c == '\x7f' => clean.push(' '),
             c => clean.push(c),
         }
     }
@@ -351,6 +389,7 @@ pub struct DiagnosticLogger {
     max_generations: usize,
     recent_lines: VecDeque<String>,
     ring_capacity: usize,
+    rotation_backoff_remaining: u32,
 }
 
 impl DiagnosticLogger {
@@ -371,6 +410,7 @@ impl DiagnosticLogger {
             max_generations,
             recent_lines: VecDeque::with_capacity(ring_capacity.min(RECENT_RING_CAPACITY)),
             ring_capacity,
+            rotation_backoff_remaining: 0,
         }
     }
 
@@ -420,13 +460,28 @@ impl DiagnosticLogger {
         out
     }
 
-    fn write_line_to_file(&self, dir: &Path, line: &str) -> std::io::Result<()> {
+    fn write_line_to_file(&mut self, dir: &Path, line: &str) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
         let active_path = dir.join(LOG_FILE_NAME);
         let next_bytes = u64::try_from(line.len().saturating_add(1)).unwrap_or(0);
         let current_len = fs::metadata(&active_path).map_or(0, |m| m.len());
         if current_len > 0 && current_len.saturating_add(next_bytes) > self.max_file_bytes {
-            rotate_log_files(dir, self.max_generations);
+            if self.max_generations == 0 {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&active_path)?;
+                file.write_all(line.as_bytes())?;
+                file.write_all(b"\n")?;
+                return Ok(());
+            }
+            if self.rotation_backoff_remaining > 0 {
+                self.rotation_backoff_remaining -= 1;
+            } else if !rotate_log_files(dir, self.max_generations) {
+                // Windows ロック等でリネーム失敗中は毎行 rename を繰り返さない
+                self.rotation_backoff_remaining = 64;
+            }
         }
         let mut file = OpenOptions::new()
             .create(true)
@@ -443,10 +498,26 @@ fn rotated_file_path(dir: &Path, generation: usize) -> PathBuf {
     dir.join(format!("{stem}.{generation}.log"))
 }
 
-fn rotate_log_files(dir: &Path, max_generations: usize) {
+/// 2 段階リネームでローテーションを実行し、成功時のみ `true` を返す。
+///
+/// 先に現行ログを一時名へ退避することで、Windows ファイルロック等で退避に失敗した際に
+/// 過去世代 `.1.log`〜`.N.log` を押し出して全消失させる不具合を防ぐ。
+fn rotate_log_files(dir: &Path, max_generations: usize) -> bool {
     if max_generations == 0 {
-        return;
+        return false;
     }
+    let active = dir.join(LOG_FILE_NAME);
+    if !active.exists() {
+        return true;
+    }
+    let staging = dir.join(format!("{LOG_FILE_NAME}.rotating"));
+    if staging.is_file() {
+        let _ = fs::remove_file(&staging);
+    }
+    if fs::rename(&active, &staging).is_err() {
+        return false;
+    }
+
     let oldest = rotated_file_path(dir, max_generations);
     if oldest.exists() {
         let _ = fs::remove_file(&oldest);
@@ -458,11 +529,8 @@ fn rotate_log_files(dir: &Path, max_generations: usize) {
             let _ = fs::rename(&src, &dst);
         }
     }
-    let active = dir.join(LOG_FILE_NAME);
-    if active.exists() {
-        let first = rotated_file_path(dir, 1);
-        let _ = fs::rename(&active, &first);
-    }
+    let _ = fs::rename(&staging, rotated_file_path(dir, 1));
+    true
 }
 
 /// 診断ロガーとグローバル panic フックを 1 回だけ初期化する。
@@ -524,22 +592,12 @@ fn record_panic(info: &PanicHookInfo<'_>) {
     let message = format!(
         "PANIC in thread `{thread_name}` at {location}: {payload} | backtrace: {backtrace}"
     );
-    // panic 時の二重ロック・デッドロックを防ぐため try_lock を使用する
-    if let Some(mutex) = LOGGER.get()
-        && let Ok(mut guard) = mutex.try_lock()
-    {
-        guard.record(LogLevel::Error, "app::panic", &message);
-    }
+    let _ = with_global_logger(|guard| guard.record(LogLevel::Error, "app::panic", &message));
 }
 
 /// 指定レベル・ターゲットで診断ログを記録する（未初期化時は no-op）。
 pub fn log_event(level: LogLevel, target: &str, message: &str) {
-    let Some(mutex) = LOGGER.get() else {
-        return;
-    };
-    if let Ok(mut guard) = mutex.lock() {
-        guard.record(level, target, message);
-    }
+    let _ = with_global_logger(|guard| guard.record(level, target, message));
 }
 
 /// `ERROR` レベルの診断ログを記録する。
@@ -565,12 +623,7 @@ pub fn log_debug(target: &str, message: &str) {
 /// 直近の診断ログスナップショットを改行区切り文字列として返す。
 #[must_use]
 pub fn recent_logs_text() -> String {
-    let Some(mutex) = LOGGER.get() else {
-        return String::new();
-    };
-    mutex
-        .try_lock()
-        .map_or_else(|_| String::new(), |guard| guard.recent_text())
+    with_global_logger(|guard| guard.recent_text()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -601,7 +654,8 @@ mod tests {
     fn redact_sensitive_text_masks_headers_queries_and_key_prefixes() {
         let raw = "x-goog-api-key: secret_google_value, Authorization: Bearer my_bearer_token \
                    https://example.com?key=url_secret_1&foo=bar&api_key=url_secret_2 \
-                   AIzaSyDummySecret1234567890 sk-proj-1234567890abcdef";
+                   AIzaSyDummySecret1234567890 sk-proj-1234567890abcdef \
+                   hf_AbCdEfGhIjKlMnOpQrStUvWxYz12345678 hf_model_cache_dir_v1";
         let masked = redact_sensitive_text(raw);
         assert!(!masked.contains("secret_google_value"));
         assert!(!masked.contains("my_bearer_token"));
@@ -609,6 +663,8 @@ mod tests {
         assert!(!masked.contains("url_secret_2"));
         assert!(!masked.contains("AIzaSyDummySecret1234567890"));
         assert!(!masked.contains("sk-proj-1234567890abcdef"));
+        assert!(!masked.contains("hf_AbCdEfGhIjKlMnOpQrStUvWxYz12345678"));
+        assert!(masked.contains("hf_model_cache_dir_v1"));
         assert!(masked.contains("foo=bar"));
         assert!(masked.contains(REDACTED));
     }
@@ -620,6 +676,10 @@ mod tests {
         assert!(out.is_char_boundary(out.len()));
         assert!(out.ends_with("..."));
         assert!(!out.contains('\n'));
+        assert_eq!(
+            sanitize_and_truncate_line("frame=1\rframe=2\x7fend", 100),
+            "frame=1 \\n frame=2 end"
+        );
     }
 
     #[test]
@@ -663,5 +723,77 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
+    }
+
+    #[test]
+    fn diagnostic_logger_truncates_when_max_generations_is_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sea_logging_truncate_test_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let mut logger = DiagnosticLogger::new(Some(temp_dir.clone()), LogLevel::Info, 120, 0, 10);
+        for idx in 0..5 {
+            logger.record(
+                LogLevel::Info,
+                "export::runner",
+                &format!("truncate test {idx}: some repeated content payload"),
+            );
+        }
+        assert!(temp_dir.join(LOG_FILE_NAME).exists());
+        assert!(!rotated_file_path(&temp_dir, 1).exists());
+        let len = fs::metadata(temp_dir.join(LOG_FILE_NAME))?.len();
+        assert!(
+            len <= 120,
+            "expected truncated file <= 120 bytes, got {len}"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_log_files_preserves_history_when_active_rename_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sea_logging_lock_test_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir)?;
+
+        fs::write(temp_dir.join(LOG_FILE_NAME), "active_content")?;
+        for gen_idx in 1..=3 {
+            fs::write(
+                rotated_file_path(&temp_dir, gen_idx),
+                format!("gen_{gen_idx}"),
+            )?;
+        }
+        // staging パスに非空ディレクトリを置くことで OS 非依存で active -> staging リネームを失敗させる
+        let staging_dir = temp_dir.join(format!("{LOG_FILE_NAME}.rotating"));
+        fs::create_dir_all(&staging_dir)?;
+        fs::write(staging_dir.join("blocker"), "x")?;
+
+        assert!(!rotate_log_files(&temp_dir, 3));
+        for gen_idx in 1..=3 {
+            let text = fs::read_to_string(rotated_file_path(&temp_dir, gen_idx))?;
+            assert_eq!(text, format!("gen_{gen_idx}"));
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reentrancy_guard_skips_nested_same_thread_entry() {
+        let outer = ReentrancyGuard::try_enter();
+        assert!(outer.is_some());
+        assert!(ReentrancyGuard::try_enter().is_none());
+        drop(outer);
+        assert!(ReentrancyGuard::try_enter().is_some());
     }
 }

@@ -349,9 +349,7 @@ fn clamp_buffer_for_gpu_texture(
     if longest <= limit {
         return None;
     }
-    if let Ok(resized) =
-        crate::media::image_loader::downscale_bgra8_if_needed(buffer.clone(), Some(limit))
-    {
+    if let Ok(resized) = crate::media::image_loader::downscale_frame_ref_to_bgra8(buffer, limit) {
         return Some(resized);
     }
     // 高品質リサイズが失敗しても GPU 検証 panic を確実に防ぐため最近傍縮小へフォールバックする

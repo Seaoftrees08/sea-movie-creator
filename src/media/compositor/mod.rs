@@ -643,9 +643,10 @@ impl WgpuCompositor {
                 "media::compositor",
                 &format!("wgpu uncaptured error: {err}"),
             );
-            if let Ok(mut guard) = err_slot.lock()
-                && guard.is_none()
-            {
+            let mut guard = err_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
                 *guard = Some(err.to_string());
             }
         }));
@@ -729,9 +730,10 @@ impl WgpuCompositor {
         let ow = out_width.max(1);
         let oh = out_height.max(1);
 
-        if let Ok(mut guard) = self.last_gpu_error.lock() {
-            *guard = None;
-        }
+        *self
+            .last_gpu_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
         if proj_w > max_dim || proj_h > max_dim || ow > max_dim || oh > max_dim {
             let msg = format!(
@@ -781,15 +783,28 @@ impl WgpuCompositor {
             &targets_ref.output.0
         };
 
-        let out = self.readback_texture_bgra8(encoder, readback_source_tex, ow, oh)?;
-        if let Ok(mut guard) = self.last_gpu_error.lock()
-            && let Some(err_msg) = guard.take()
-        {
+        let readback_res = self.readback_texture_bgra8(encoder, readback_source_tex, ow, oh);
+        let gpu_error = self
+            .last_gpu_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(err_msg) = gpu_error {
+            // 未捕捉 GPU エラー後は無効化されたキャッシュ済みターゲット/テクスチャを再利用しないよう破棄する
+            self.targets = None;
+            self.texture_pool.clear();
             return Err(CompositorError::DeviceCreation(format!(
                 "wgpu uncaptured error: {err_msg}"
             )));
         }
-        Ok(out)
+        match readback_res {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.targets = None;
+                self.texture_pool.clear();
+                Err(err)
+            }
+        }
     }
 
     fn encode_blit_downscale(

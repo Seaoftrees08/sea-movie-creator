@@ -3204,7 +3204,7 @@ impl AppController {
         let mut sources = crate::export::runner::ExportMediaSources::new(project_dir);
         sources.seed_from_cache_and_mixer(&self.frame_cache, &self.mixer);
 
-        self.export_dialog.last_error = None;
+        self.export_dialog.clear_error();
         self.export_dialog.last_completed = None;
         let handle = crate::export::runner::spawn_export_job(
             self.document.clone(),

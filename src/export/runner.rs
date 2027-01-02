@@ -1293,6 +1293,7 @@ pub fn spawn_export_job(
     let (result_tx, result_rx) = mpsc::channel();
 
     thread::spawn(move || {
+        let started = Instant::now();
         let last_stage = Arc::new(Mutex::new("初期化中".to_owned()));
         let stage_for_cb = Arc::clone(&last_stage);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1320,6 +1321,21 @@ pub fn spawn_export_job(
                 let detail = extract_panic_message(payload.as_ref());
                 let err_msg = format!("書き出し中に内部エラーが発生しました ({stage}): {detail}");
                 crate::core::logging::log_error("export::runner", &err_msg);
+                if request.output_path.exists() {
+                    let _ = fs::remove_file(&request.output_path);
+                }
+                let total_frames = request
+                    .end_frame
+                    .get()
+                    .saturating_sub(request.start_frame.get());
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let _ = progress_tx.send(ExportProgress {
+                    phase: ExportPhase::Failed,
+                    frames_completed: 0,
+                    total_frames,
+                    elapsed_ms,
+                    message: err_msg.clone(),
+                });
                 Err(err_msg)
             }
         };
