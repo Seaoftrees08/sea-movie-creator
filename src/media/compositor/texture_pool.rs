@@ -144,13 +144,18 @@ impl GpuTexturePool {
             return &self.entries[key].view;
         }
 
-        let w = buffer.width.max(1);
-        let h = buffer.height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let clamped = clamp_buffer_for_gpu_texture(buffer, max_dim);
+        // レイアウト計算は元アセット論理解像度で行うため、アップロード解像度を制限しても構図は維持される
+        let active_buf = clamped.as_ref().unwrap_or(buffer);
+
+        let w = active_buf.width.max(1);
+        let h = active_buf.height.max(1);
         let bgra_owned;
-        let pixels = if buffer.format == crate::media::decoder::FramePixelFormat::Bgra8 {
-            &buffer.data
+        let pixels = if active_buf.format == crate::media::decoder::FramePixelFormat::Bgra8 {
+            &active_buf.data
         } else {
-            bgra_owned = buffer.to_bgra8();
+            bgra_owned = active_buf.to_bgra8();
             &bgra_owned
         };
 
@@ -318,4 +323,82 @@ fn create_render_target(
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+/// GPU テクスチャ寸法上限 `max_dim` を超えるバッファのみ縦横比を保って縮小したコピーを返す。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn clamp_buffer_for_gpu_texture(
+    buffer: &VideoFrameBuffer,
+    max_dim: u32,
+) -> Option<VideoFrameBuffer> {
+    let limit = max_dim.max(1);
+    let longest = buffer.width.max(buffer.height);
+    if longest <= limit {
+        return None;
+    }
+    if let Ok(resized) =
+        crate::media::image_loader::downscale_bgra8_if_needed(buffer.clone(), Some(limit))
+    {
+        return Some(resized);
+    }
+    // 高品質リサイズが失敗しても GPU 検証 panic を確実に防ぐため最近傍縮小へフォールバックする
+    let ratio = f64::from(limit) / f64::from(longest);
+    let target_w = ((f64::from(buffer.width) * ratio).round() as u32)
+        .max(1)
+        .min(limit);
+    let target_h = ((f64::from(buffer.height) * ratio).round() as u32)
+        .max(1)
+        .min(limit);
+    let src_bgra = buffer.to_bgra8();
+    let src_w = buffer.width.max(1) as usize;
+    let src_h = buffer.height.max(1) as usize;
+    let dst_w = target_w as usize;
+    let dst_h = target_h as usize;
+    let mut dst = vec![0_u8; dst_w.saturating_mul(dst_h).saturating_mul(4)];
+    for y in 0..dst_h {
+        let sy = (y.saturating_mul(src_h) / dst_h).min(src_h.saturating_sub(1));
+        for x in 0..dst_w {
+            let sx = (x.saturating_mul(src_w) / dst_w).min(src_w.saturating_sub(1));
+            let src_idx = (sy.saturating_mul(src_w).saturating_add(sx)).saturating_mul(4);
+            let dst_idx = (y.saturating_mul(dst_w).saturating_add(x)).saturating_mul(4);
+            if let (Some(src_px), Some(dst_px)) = (
+                src_bgra.get(src_idx..src_idx + 4),
+                dst.get_mut(dst_idx..dst_idx + 4),
+            ) {
+                dst_px.copy_from_slice(src_px);
+            }
+        }
+    }
+    VideoFrameBuffer::new_bgra8(target_w, target_h, dst).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_buffer_for_gpu_texture_scales_oversized_and_skips_within_limit() -> Result<(), String>
+    {
+        let ok_buf = VideoFrameBuffer::solid_bgra8(
+            1920,
+            1080,
+            crate::core::color::RgbaColor::new(255, 0, 0, 255),
+        );
+        assert!(clamp_buffer_for_gpu_texture(&ok_buf, 2048).is_none());
+
+        let big_buf = VideoFrameBuffer::solid_bgra8(
+            4000,
+            2000,
+            crate::core::color::RgbaColor::new(0, 0, 255, 255),
+        );
+        let resized = clamp_buffer_for_gpu_texture(&big_buf, 2048)
+            .ok_or("expected oversized buffer to be clamped")?;
+        assert_eq!(resized.width, 2048);
+        assert_eq!(resized.height, 1024);
+        Ok(())
+    }
 }

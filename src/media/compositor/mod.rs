@@ -5,8 +5,7 @@
 
 pub mod texture_pool;
 
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
@@ -610,6 +609,7 @@ pub struct WgpuCompositor {
     _dummy_bg_tex: wgpu::Texture,
     targets: Option<CompositorTargets>,
     texture_pool: GpuTexturePool,
+    last_gpu_error: Arc<Mutex<Option<String>>>,
 }
 
 impl WgpuCompositor {
@@ -627,13 +627,24 @@ impl WgpuCompositor {
         let adapter = request_best_adapter(&instance)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sea_wgpu_compositor_device"),
+            // 高解像度写真・4K 書き出しが 2048px 固定上限で panic しないようアダプタ実上限まで引き上げる
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|err| CompositorError::DeviceCreation(err.to_string()))?;
+
+        let last_gpu_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_slot = Arc::clone(&last_gpu_error);
+        device.on_uncaptured_error(Arc::new(move |err| {
+            if let Ok(mut guard) = err_slot.lock()
+                && guard.is_none()
+            {
+                *guard = Some(err.to_string());
+            }
+        }));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sea_layer_composite_shader"),
@@ -678,6 +689,7 @@ impl WgpuCompositor {
             _dummy_bg_tex: dummy_bg_tex,
             targets: None,
             texture_pool: GpuTexturePool::new(),
+            last_gpu_error,
         })
     }
 
@@ -702,6 +714,16 @@ impl WgpuCompositor {
         let proj_h = scene.project_height.max(1);
         let ow = out_width.max(1);
         let oh = out_height.max(1);
+
+        if let Ok(mut guard) = self.last_gpu_error.lock() {
+            *guard = None;
+        }
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        if proj_w > max_dim || proj_h > max_dim || ow > max_dim || oh > max_dim {
+            return Err(CompositorError::DeviceCreation(format!(
+                "render target ({proj_w}x{proj_h} -> {ow}x{oh}) exceeds GPU max_texture_dimension_2d ({max_dim})"
+            )));
+        }
 
         let targets = self
             .targets
@@ -743,7 +765,15 @@ impl WgpuCompositor {
             &targets_ref.output.0
         };
 
-        self.readback_texture_bgra8(encoder, readback_source_tex, ow, oh)
+        let out = self.readback_texture_bgra8(encoder, readback_source_tex, ow, oh)?;
+        if let Ok(mut guard) = self.last_gpu_error.lock()
+            && let Some(err_msg) = guard.take()
+        {
+            return Err(CompositorError::DeviceCreation(format!(
+                "wgpu uncaptured error: {err_msg}"
+            )));
+        }
+        Ok(out)
     }
 
     fn encode_blit_downscale(
