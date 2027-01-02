@@ -111,3 +111,23 @@ opt-level = 2
 
 [profile.dev.package.rav1e]
 opt-level = 2
+
+# 静止画の JPEG/PNG/WebP デコードおよび Lanczos3 縮小は opt-level=0 だと高解像度写真 1 枚あたり
+# 10 秒以上かかりデバッグ実行で UI がフリーズするため、メディアデコーダ系クレートのみ最適化する
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+[profile.dev.package.zune-core]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.image-webp]
+opt-level = 2
