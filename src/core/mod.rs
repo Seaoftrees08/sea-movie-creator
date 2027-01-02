@@ -5,6 +5,7 @@ pub mod color;
 pub mod expression;
 pub mod frame_rate;
 pub mod ids;
+pub mod logging;
 pub mod schema;
 pub mod time;
 
