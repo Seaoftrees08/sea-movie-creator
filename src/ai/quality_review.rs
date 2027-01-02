@@ -955,7 +955,10 @@ pub fn check_draft_quality(
                                 "[{:.0}..{:.0}] x [{:.0}..{:.0}]",
                                 box_rect.left, box_rect.right, box_rect.top, box_rect.bottom
                             ),
-                            message: "字幕が安全マージン（6%）をわずかに超過しています（画面内）".to_owned(),
+                            message: format!(
+                                "字幕が安全マージン（{:.0}%）をわずかに超過しています（画面内）",
+                                margin * 100.0
+                            ),
                             suggested_action: "必要に応じて apply_scene_layout や max_width_px で余白を広げてください".to_owned(),
                         });
                     }

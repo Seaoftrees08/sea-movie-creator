@@ -508,6 +508,7 @@ impl HostToolRegistry {
         reg.register(Box::new(BatchUpdateClipsTool));
         reg.register(Box::new(BatchDeleteClipsTool));
         reg.register(Box::new(InstallGoogleFontTool));
+        reg.register(Box::new(ReloadUserDownloadedFontsTool));
         reg.register(Box::new(ListFolderFilesTool));
         reg.register(Box::new(ReadTextFileTool));
         reg.register(Box::new(RunShellCommandTool));
@@ -2219,6 +2220,35 @@ impl AgentTool for InstallGoogleFontTool {
     }
 }
 
+struct ReloadUserDownloadedFontsTool;
+
+impl AgentTool for ReloadUserDownloadedFontsTool {
+    fn descriptor(&self) -> AgentToolDescriptor {
+        AgentToolDescriptor {
+            name: "reload_user_downloaded_fonts".to_owned(),
+            category: "media".to_owned(),
+            description: "アプリ専用ダウンロードフォントフォルダ内の TTF/OTF ファイルを再走査し、字幕レンダラへ再起動なしで即時反映します。".to_owned(),
+            safety_class: ToolSafetyClass::ReadOnly,
+            supports_progress: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        }
+    }
+
+    fn execute(&self, _args: &Value, _ctx: &mut ToolExecutionContext<'_>) -> Result<Value, String> {
+        let reloaded_count = crate::media::subtitle_renderer::reload_user_downloaded_fonts()?;
+        let fonts_dir = crate::media::google_fonts::user_downloaded_fonts_dir()
+            .map(|p| p.display().to_string());
+        Ok(json!({
+            "reloaded_count": reloaded_count,
+            "fonts_dir": fonts_dir,
+            "status": "reloaded",
+        }))
+    }
+}
+
 struct ListFolderFilesTool;
 
 impl AgentTool for ListFolderFilesTool {
@@ -2286,7 +2316,7 @@ impl AgentTool for RunShellCommandTool {
                 "required": ["command"],
                 "properties": {
                     "command": { "type": "string", "description": "実行するシェルコマンド文字列。" },
-                    "shell": { "type": "string", "enum": ["powershell", "cmd"], "default": "powershell" },
+                    "shell": { "type": "string", "enum": ["powershell", "cmd", "sh"], "default": "powershell" },
                     "working_dir": { "type": "string", "description": "作業ディレクトリ（省略時はプロジェクト／許可フォルダ）。許可外は HighRisk 承認必須。" },
                     "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 120, "default": 30 }
                 }

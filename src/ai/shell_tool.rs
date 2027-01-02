@@ -4,10 +4,11 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +45,8 @@ pub enum ShellKind {
     Powershell,
     /// Windows コマンドプロンプト（`cmd.exe`）。
     Cmd,
+    /// POSIX シェル（`sh -c`、非 Windows で `pwsh` 未導入時の明示解決先または直接指定）。
+    Sh,
 }
 
 impl ShellKind {
@@ -53,6 +56,7 @@ impl ShellKind {
         match self {
             Self::Powershell => "powershell",
             Self::Cmd => "cmd",
+            Self::Sh => "sh",
         }
     }
 
@@ -60,16 +64,70 @@ impl ShellKind {
     ///
     /// # Errors
     ///
-    /// `powershell` / `cmd` 以外が渡された場合。
+    /// `powershell` / `cmd` / `sh` 以外が渡された場合。
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "powershell" | "pwsh" => Ok(Self::Powershell),
             "cmd" | "cmd.exe" => Ok(Self::Cmd),
+            "sh" => Ok(Self::Sh),
             other => Err(format!(
-                "run_shell_command: unsupported shell `{other}` (expected \"powershell\" or \"cmd\")"
+                "run_shell_command: unsupported shell `{other}` (expected \"powershell\", \"cmd\", or \"sh\")"
             )),
         }
     }
+}
+
+/// 実行環境の OS・導入済みシェルに応じて実際に起動する [`ShellKind`] を事前に一意解決する。
+///
+/// 承認カードの `shell` 表示・危険度分類器・実実行プロセスが常に同一シェル種別を参照するよう統一する。
+///
+/// # Errors
+///
+/// 現在の OS で利用できないシェルが明示指定された場合。
+pub fn resolve_effective_shell(requested: ShellKind) -> Result<ShellKind, String> {
+    #[cfg(target_os = "windows")]
+    {
+        match requested {
+            ShellKind::Powershell => Ok(ShellKind::Powershell),
+            ShellKind::Cmd => Ok(ShellKind::Cmd),
+            ShellKind::Sh => Err(
+                "run_shell_command: `sh` shell is only available on Unix-like OS; use `powershell` or `cmd`"
+                    .to_owned(),
+            ),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match requested {
+            ShellKind::Powershell => {
+                if is_pwsh_available() {
+                    Ok(ShellKind::Powershell)
+                } else {
+                    Ok(ShellKind::Sh)
+                }
+            }
+            ShellKind::Sh => Ok(ShellKind::Sh),
+            ShellKind::Cmd => Err(
+                "run_shell_command: `cmd` shell is only available on Windows; use `powershell` or `sh`"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_pwsh_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("pwsh")
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    })
 }
 
 /// シェルコマンドの Fail-Closed 静的危険度分類。
@@ -220,8 +278,16 @@ pub fn resolve_shell_working_dir(
         .or_else(|| std::env::current_dir().ok())
         .ok_or_else(|| "run_shell_command: failed to resolve default working_dir".to_owned())?;
 
-    let target = match raw_working_dir.map(str::trim).filter(|s| !s.is_empty()) {
+    let trimmed_raw = raw_working_dir.map(str::trim).filter(|s| !s.is_empty());
+    let target = match trimmed_raw {
         Some(raw) => {
+            // 非 Windows 環境でも Windows 形式 UNC 文字列を `is_dir()` 前に統一拒否する
+            #[cfg(not(target_os = "windows"))]
+            if raw.starts_with("\\\\") {
+                return Err(format!(
+                    "run_shell_command: blocked UNC working_dir prefix: {raw}"
+                ));
+            }
             let p = PathBuf::from(raw);
             if p.is_absolute() {
                 p
@@ -231,6 +297,12 @@ pub fn resolve_shell_working_dir(
         }
         None => default_dir,
     };
+
+    // 承認前の外部 SMB 接続・NTLM 漏洩を防ぐため、`is_dir()` / `canonicalize()` より前に
+    // 許可外 UNC・デバイス名前空間プレフィックスを Fail-Closed で拒否する。
+    scope.ensure_safe_path_prefix(&target).map_err(|err| {
+        format!("run_shell_command: blocked UNC or device working_dir prefix: {err}")
+    })?;
 
     if !target.is_dir() {
         return Err(format!(
@@ -410,18 +482,29 @@ fn has_command_word(lower: &str, word: &str) -> bool {
 }
 
 fn is_strict_read_only_safe(command: &str, shell: ShellKind) -> bool {
-    // 連結・リダイレクト・サブ式・難読化・スクリプトブロック・改行を 1 つでも含めば Fail-Closed で不許可
+    // 連結・リダイレクト・式評価・.NET メソッド呼び出し・変数展開・難読化・親ディレクトリ参照・
+    // ドライブ指定/UNC/ホーム展開を 1 つでも含めば Fail-Closed で不許可（ModerateMutation へ倒す）
     if command.contains('\n')
         || command.contains('\r')
         || command.contains(';')
         || command.contains('&')
         || command.contains('>')
         || command.contains('<')
-        || command.contains("$(")
         || command.contains('`')
         || command.contains('{')
         || command.contains('}')
         || command.contains('%')
+        || command.contains('(')
+        || command.contains(')')
+        || command.contains('[')
+        || command.contains(']')
+        || command.contains('$')
+        || command.contains('@')
+        || command.contains('^')
+        || command.contains('~')
+        || command.contains(':')
+        || command.contains("..")
+        || command.contains("\\\\")
         || command.contains("||")
     {
         return false;
@@ -450,6 +533,9 @@ fn is_strict_read_only_safe(command: &str, shell: ShellKind) -> bool {
         "node",
         "bash",
         "sh",
+        "eval",
+        "exec",
+        "source",
     ] {
         if has_command_word(&lower, forbidden) || lower.contains("env:") {
             return false;
@@ -463,7 +549,8 @@ fn is_strict_read_only_safe(command: &str, shell: ShellKind) -> bool {
     }
 
     for (idx, stage) in stages.iter().enumerate() {
-        let Some(first_word) = stage.split_whitespace().next() else {
+        let mut tokens = stage.split_whitespace();
+        let Some(first_word) = tokens.next() else {
             return false;
         };
         let cmd_lower = first_word
@@ -473,9 +560,57 @@ fn is_strict_read_only_safe(command: &str, shell: ShellKind) -> bool {
         if !is_allowed_read_only_stage(shell, idx, &cmd_lower) {
             return false;
         }
+        // 引数側のパス境界検証: `working_dir` 外へ脱出する絶対パス・ルート相対パスを拒否
+        for arg in tokens {
+            if !is_safe_read_only_arg(shell, arg) {
+                return false;
+            }
+        }
     }
 
     true
+}
+
+fn is_safe_read_only_arg(shell: ShellKind, raw_arg: &str) -> bool {
+    let trimmed = raw_arg.trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Windows ドライブルート相対パス（`\Windows` 等）を拒否
+    if trimmed.starts_with('\\') {
+        return false;
+    }
+    // `/` 始まりは POSIX 絶対パスまたは cmd スイッチ。cmd の安全な読み取り専用スイッチのみ許可する。
+    if trimmed.starts_with('/') {
+        return matches!(shell, ShellKind::Cmd) && is_safe_cmd_slash_switch(trimmed);
+    }
+    true
+}
+
+fn is_safe_cmd_slash_switch(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "/b" | "/w"
+            | "/i"
+            | "/n"
+            | "/v"
+            | "/c"
+            | "/l"
+            | "/r"
+            | "/m"
+            | "/a"
+            | "/o"
+            | "/on"
+            | "/od"
+            | "/os"
+            | "/oe"
+            | "/ad"
+            | "/a-d"
+            | "/p"
+            | "/q"
+            | "/x"
+            | "/4"
+    )
 }
 
 fn is_allowed_read_only_stage(shell: ShellKind, stage_idx: usize, cmd_lower: &str) -> bool {
@@ -528,6 +663,19 @@ fn is_allowed_read_only_stage(shell: ShellKind, stage_idx: usize, cmd_lower: &st
                 matches!(cmd_lower, "findstr" | "find" | "sort")
             }
         }
+        ShellKind::Sh => {
+            if stage_idx == 0 {
+                matches!(
+                    cmd_lower,
+                    "ls" | "cat" | "head" | "tail" | "grep" | "wc" | "pwd" | "stat"
+                )
+            } else {
+                matches!(
+                    cmd_lower,
+                    "head" | "tail" | "grep" | "wc" | "sort" | "uniq" | "cut" | "tr"
+                )
+            }
+        }
     }
 }
 
@@ -549,12 +697,16 @@ pub fn evaluate_shell_tool_gate(
             );
         }
     };
-    let shell = match args.get("shell").and_then(Value::as_str) {
+    let requested_shell = match args.get("shell").and_then(Value::as_str) {
         Some(raw) => match ShellKind::parse(raw) {
             Ok(s) => s,
             Err(err) => return ShellApprovalDecision::RejectBlocked(err),
         },
         None => ShellKind::Powershell,
+    };
+    let shell = match resolve_effective_shell(requested_shell) {
+        Ok(effective) => effective,
+        Err(err) => return ShellApprovalDecision::RejectBlocked(err),
     };
 
     let protected_dirs = collect_protected_settings_dirs();
@@ -614,7 +766,8 @@ pub fn decode_and_truncate_utf8_safe(bytes: &[u8], max_bytes: usize) -> (String,
 fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
     mut reader: R,
     limit: usize,
-) -> thread::JoinHandle<(Vec<u8>, bool)> {
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 4096];
@@ -636,12 +789,43 @@ fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
                 }
             }
         }
-        (buf, truncated)
-    })
+        let _ = tx.send((buf, truncated));
+    });
+    rx
 }
 
-// 非 Windows 環境では `ShellKind::Cmd` が `Err` を返すため共通シグネチャとして `Result` を維持する
-#[cfg_attr(target_os = "windows", allow(clippy::unnecessary_wraps))]
+fn collect_reader_output(
+    rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>,
+    wait_budget: Duration,
+) -> (Vec<u8>, bool) {
+    let Some(receiver) = rx else {
+        return (Vec::new(), false);
+    };
+    match receiver.recv_timeout(wait_budget) {
+        Ok(res) => res,
+        // タイムアウト／キャンセル後に孤児孫プロセスがパイプを保持していても無期限ブロックさせない
+        Err(_) => (Vec::new(), true),
+    }
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn build_shell_command_invocation(
     shell: ShellKind,
     command: &str,
@@ -680,90 +864,53 @@ fn build_shell_command_invocation(
                 "cmd.exe".to_owned(),
                 vec!["/C".to_owned(), format!("chcp 65001 >nul & {command}")],
             )),
+            ShellKind::Sh => Err(
+                "run_shell_command: `sh` shell is only available on Unix-like OS; use `powershell` or `cmd`"
+                    .to_owned(),
+            ),
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         match shell {
-            ShellKind::Powershell => {
-                if Command::new("pwsh")
-                    .arg("-NoProfile")
-                    .arg("-NonInteractive")
-                    .arg("-Version")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok()
-                {
-                    Ok((
-                        "pwsh".to_owned(),
-                        vec![
-                            "-NoProfile".to_owned(),
-                            "-NonInteractive".to_owned(),
-                            "-Command".to_owned(),
-                            command.to_owned(),
-                        ],
-                    ))
-                } else {
-                    Ok(("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()]))
-                }
-            }
+            ShellKind::Powershell => Ok((
+                "pwsh".to_owned(),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    command.to_owned(),
+                ],
+            )),
+            ShellKind::Sh => Ok(("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()])),
             ShellKind::Cmd => Err(
-                "run_shell_command: `cmd` shell is only available on Windows; use `powershell` or `list_folder_files`/`read_text_file`"
+                "run_shell_command: `cmd` shell is only available on Windows; use `powershell` or `sh`"
                     .to_owned(),
             ),
         }
     }
 }
 
-/// `run_shell_command` ホストツールを実行する。
-///
-/// ツール実行直前にも `Blocked` 再検証・機密環境変数隔離・タイムアウト強制終了・
-/// 64 KiB UTF-8 境界切り詰め・`redact_sensitive_text` 出力マスク・監査ログ記録を必ず行う。
-///
-/// # Errors
-///
-/// 引数不正、`Blocked` 判定、`working_dir` 不正、または子プロセス起動失敗時。
-#[allow(clippy::too_many_lines)]
-pub fn execute_run_shell_command(
-    args: &Value,
-    ctx: &mut ToolExecutionContext<'_>,
-) -> Result<Value, String> {
-    let command = args
-        .get("command")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "run_shell_command: non-empty string `command` is required".to_owned())?;
-    let shell = match args.get("shell").and_then(Value::as_str) {
-        Some(raw) => ShellKind::parse(raw)?,
-        None => ShellKind::Powershell,
-    };
-    let default_timeout = ctx.runtime_settings.shell_timeout_secs.clamp(5, 120);
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .map_or(default_timeout, |v| v.clamp(5, 120));
+struct ShellProcessOutcome {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    stdout_raw: Vec<u8>,
+    stdout_trunc: bool,
+    stderr_raw: Vec<u8>,
+    stderr_trunc: bool,
+    elapsed_ms: u128,
+}
 
-    let protected_dirs = collect_protected_settings_dirs();
-    let (working_dir, within_scope) = resolve_shell_working_dir(
-        args.get("working_dir").and_then(Value::as_str),
-        ctx.folder_scope,
-        ctx.project_dir,
-        &protected_dirs,
-    )?;
-
-    let risk = classify_shell_command(command, shell, within_scope, &protected_dirs);
-    if risk == ShellCommandRisk::Blocked {
-        return Err(
-            "run_shell_command: command was blocked by security policy (risk=blocked)".to_owned(),
-        );
-    }
-
-    let (program, prog_args) = build_shell_command_invocation(shell, command)?;
-    let mut cmd = Command::new(&program);
-    cmd.args(&prog_args)
-        .current_dir(&working_dir)
+fn spawn_and_wait_shell_process(
+    program: &str,
+    prog_args: &[String],
+    working_dir: &Path,
+    timeout: Duration,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ShellProcessOutcome, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(prog_args)
+        .current_dir(working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -785,17 +932,17 @@ pub fn execute_run_shell_command(
         .spawn()
         .map_err(|err| format!("run_shell_command: failed to spawn `{program}`: {err}"))?;
 
-    let stdout_handle = child
+    let stdout_rx = child
         .stdout
         .take()
         .map(|out| spawn_capped_reader(out, MAX_TOOL_TEXT_OUTPUT_BYTES));
-    let stderr_handle = child
+    let stderr_rx = child
         .stderr
         .take()
         .map(|err| spawn_capped_reader(err, MAX_TOOL_TEXT_OUTPUT_BYTES));
 
-    let timeout = Duration::from_secs(timeout_secs);
     let mut timed_out = false;
+    let mut killed_early = false;
     let mut exit_code: Option<i32> = None;
 
     loop {
@@ -805,20 +952,17 @@ pub fn execute_run_shell_command(
                 break;
             }
             Ok(None) => {
-                let cancelled = ctx
-                    .cancelled
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
-                if started.elapsed() >= timeout || cancelled {
+                let is_cancelled = cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
+                if started.elapsed() >= timeout || is_cancelled {
                     timed_out = started.elapsed() >= timeout;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    killed_early = true;
+                    kill_process_tree(&mut child);
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 return Err(format!(
                     "run_shell_command: failed while waiting for child process: {err}"
                 ));
@@ -826,23 +970,124 @@ pub fn execute_run_shell_command(
         }
     }
 
-    let (stdout_raw, stdout_trunc) = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| (Vec::new(), false));
-    let (stderr_raw, stderr_trunc) = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| (Vec::new(), false));
+    // 強制終了時は孤児孫プロセスによるパイプ保持でハングしないよう短い有界待機に切り替える
+    let reader_budget = if killed_early {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_secs(2)
+    };
+    let (stdout_raw, stdout_trunc) = collect_reader_output(stdout_rx, reader_budget);
+    let (stderr_raw, stderr_trunc) = collect_reader_output(stderr_rx, reader_budget);
+
+    Ok(ShellProcessOutcome {
+        exit_code,
+        timed_out,
+        stdout_raw,
+        stdout_trunc,
+        stderr_raw,
+        stderr_trunc,
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+fn snapshot_user_fonts_dir() -> Option<Vec<(String, u64, Option<SystemTime>)>> {
+    let dir = crate::media::google_fonts::user_downloaded_fonts_dir()?;
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Some(Vec::new());
+    };
+    let mut entries: Vec<(String, u64, Option<SystemTime>)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let is_font = e.path().extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf")
+            });
+            if !is_font {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let meta = e.metadata().ok()?;
+            Some((name, meta.len(), meta.modified().ok()))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(entries)
+}
+
+/// `run_shell_command` ホストツールを実行する。
+///
+/// ツール実行直前にも `Blocked` 再検証・機密環境変数隔離・タイムアウト強制終了・
+/// 64 KiB UTF-8 境界切り詰め・`redact_sensitive_text` 出力マスク・監査ログ記録を必ず行う。
+///
+/// # Errors
+///
+/// 引数不正、`Blocked` 判定、`working_dir` 不正、または子プロセス起動失敗時。
+pub fn execute_run_shell_command(
+    args: &Value,
+    ctx: &mut ToolExecutionContext<'_>,
+) -> Result<Value, String> {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "run_shell_command: non-empty string `command` is required".to_owned())?;
+    let requested_shell = match args.get("shell").and_then(Value::as_str) {
+        Some(raw) => ShellKind::parse(raw)?,
+        None => ShellKind::Powershell,
+    };
+    let shell = resolve_effective_shell(requested_shell)?;
+    let default_timeout = ctx.runtime_settings.shell_timeout_secs.clamp(5, 120);
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map_or(default_timeout, |v| v.clamp(5, 120));
+
+    let protected_dirs = collect_protected_settings_dirs();
+    let (working_dir, within_scope) = resolve_shell_working_dir(
+        args.get("working_dir").and_then(Value::as_str),
+        ctx.folder_scope,
+        ctx.project_dir,
+        &protected_dirs,
+    )?;
+
+    let risk = classify_shell_command(command, shell, within_scope, &protected_dirs);
+    if risk == ShellCommandRisk::Blocked {
+        return Err(
+            "run_shell_command: command was blocked by security policy (risk=blocked)".to_owned(),
+        );
+    }
+
+    let fonts_before = (risk != ShellCommandRisk::ReadOnlySafe)
+        .then(snapshot_user_fonts_dir)
+        .flatten();
+    let (program, prog_args) = build_shell_command_invocation(shell, command)?;
+    let outcome = spawn_and_wait_shell_process(
+        &program,
+        &prog_args,
+        &working_dir,
+        Duration::from_secs(timeout_secs),
+        ctx.cancelled.map(std::sync::Arc::as_ref),
+    )?;
+
+    // シェル経由で `user_downloaded_fonts_dir()` へ TTF/OTF が配置された場合は再起動なしで即時反映する
+    let mut reloaded_fonts_count = 0_usize;
+    if let Some(before) = fonts_before
+        && outcome.exit_code == Some(0)
+        && snapshot_user_fonts_dir().is_some_and(|after| after != before)
+        && let Ok(count) = crate::media::subtitle_renderer::reload_user_downloaded_fonts()
+    {
+        reloaded_fonts_count = count;
+    }
 
     let (stdout_decoded, out_dec_trunc) =
-        decode_and_truncate_utf8_safe(&stdout_raw, MAX_TOOL_TEXT_OUTPUT_BYTES);
+        decode_and_truncate_utf8_safe(&outcome.stdout_raw, MAX_TOOL_TEXT_OUTPUT_BYTES);
     let (stderr_decoded, err_dec_trunc) =
-        decode_and_truncate_utf8_safe(&stderr_raw, MAX_TOOL_TEXT_OUTPUT_BYTES);
+        decode_and_truncate_utf8_safe(&outcome.stderr_raw, MAX_TOOL_TEXT_OUTPUT_BYTES);
 
     // 多層防御: LLM へ返却する前にも必ず機密パターンをマスクする
     let stdout_safe = redact_sensitive_text(&stdout_decoded);
     let stderr_safe = redact_sensitive_text(&stderr_decoded);
-    let truncated = stdout_trunc || stderr_trunc || out_dec_trunc || err_dec_trunc;
-    let elapsed_ms = started.elapsed().as_millis();
+    let truncated = outcome.stdout_trunc || outcome.stderr_trunc || out_dec_trunc || err_dec_trunc;
     let approval_mode_str = ctx.runtime_settings.shell_approval_mode.as_str();
 
     let audit_msg = format!(
@@ -850,17 +1095,17 @@ pub fn execute_run_shell_command(
         shell.as_str(),
         risk.as_str(),
         approval_mode_str,
-        exit_code,
-        timed_out,
-        elapsed_ms,
+        outcome.exit_code,
+        outcome.timed_out,
+        outcome.elapsed_ms,
         working_dir.display(),
         redact_sensitive_text(command),
     );
     crate::core::logging::log_info("ai.shell_tool", &audit_msg);
 
     Ok(json!({
-        "exit_code": exit_code,
-        "timed_out": timed_out,
+        "exit_code": outcome.exit_code,
+        "timed_out": outcome.timed_out,
         "stdout": stdout_safe,
         "stderr": stderr_safe,
         "truncated": truncated,
@@ -868,6 +1113,7 @@ pub fn execute_run_shell_command(
         "working_dir": working_dir.display().to_string(),
         "risk_level": risk.as_str(),
         "approval_mode": approval_mode_str,
+        "reloaded_fonts_count": reloaded_fonts_count,
     }))
 }
 
@@ -1053,10 +1299,11 @@ pub fn execute_read_text_file(
         return Err("read_text_file: binary file is not supported".to_owned());
     }
 
-    let encoding = if std::str::from_utf8(&raw[..raw.len().min(max_bytes)]).is_ok() {
-        "utf-8"
-    } else {
-        "utf-8-lossy"
+    let probe = &raw[..raw.len().min(max_bytes)];
+    let encoding = match std::str::from_utf8(probe) {
+        Ok(_) => "utf-8",
+        Err(err) if err.error_len().is_none() => "utf-8",
+        Err(_) => "utf-8-lossy",
     };
     let (decoded, truncated) = decode_and_truncate_utf8_safe(&raw, max_bytes);
     let safe_content = redact_sensitive_text(&decoded);
@@ -1283,7 +1530,8 @@ mod tests {
     #[test]
     fn powershell_invocation_includes_noprofile_noninteractive_and_redacts_secrets()
     -> Result<(), String> {
-        let (_, args) = build_shell_command_invocation(ShellKind::Powershell, "Get-ChildItem")?;
+        let effective = resolve_effective_shell(ShellKind::Powershell)?;
+        let (_, args) = build_shell_command_invocation(effective, "Get-ChildItem")?;
         #[cfg(target_os = "windows")]
         {
             assert!(args.iter().any(|a| a == "-NoProfile"));
@@ -1380,6 +1628,183 @@ mod tests {
             gate_blocked,
             ShellApprovalDecision::RejectBlocked(_)
         ));
+
+        let _ = fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_read_only_rejects_expression_eval_obfuscation_and_outside_paths() {
+        let protected = vec![PathBuf::from("C:/app/custom_settings")];
+        let rejected_cases = [
+            // .NET メソッド呼び出しによる任意プロセス起動（RCE バイパス）
+            (
+                "Get-Content ([System.Diagnostics.Process]::Start('calc.exe'))",
+                ShellKind::Powershell,
+            ),
+            // 文字列連結難読化
+            (
+                "Get-Content (\"set\"+\"tings/ai_settings.json\")",
+                ShellKind::Powershell,
+            ),
+            // 環境変数・ホーム変数展開
+            ("Get-Content $HOME\\.ssh\\id_rsa", ShellKind::Powershell),
+            // 親ディレクトリ参照による許可フォルダ脱出
+            ("Get-Content ..\\..\\.env", ShellKind::Powershell),
+            // 絶対パス指定による許可フォルダ外アクセス
+            (
+                "Get-Content C:\\Users\\alice\\.ssh\\id_rsa",
+                ShellKind::Powershell,
+            ),
+            ("dir C:\\Users", ShellKind::Cmd),
+            ("dir \\Windows", ShellKind::Cmd),
+            // cmd キャレット難読化
+            ("type ^s^e^t^t^i^n^g^s\\ai_settings.json", ShellKind::Cmd),
+            // POSIX 絶対パス・ホーム展開・サブシェル
+            ("cat /etc/passwd", ShellKind::Sh),
+            ("cat ~/.ssh/id_rsa", ShellKind::Sh),
+            ("cat ../secret.txt", ShellKind::Sh),
+            ("cat $(echo notes.txt)", ShellKind::Sh),
+        ];
+
+        for (cmd, shell) in rejected_cases {
+            let risk = classify_shell_command(cmd, shell, true, &protected);
+            assert_ne!(
+                risk,
+                ShellCommandRisk::ReadOnlySafe,
+                "must NOT classify `{cmd}` ({shell:?}) as ReadOnlySafe"
+            );
+        }
+
+        // 許可フォルダ内の純粋な相対パス読み取り専用コマンドは引き続き ReadOnlySafe
+        assert_eq!(
+            classify_shell_command(
+                "cat notes.txt | head -n 20",
+                ShellKind::Sh,
+                true,
+                &protected
+            ),
+            ShellCommandRisk::ReadOnlySafe
+        );
+    }
+
+    #[test]
+    fn resolve_shell_working_dir_blocks_unapproved_unc_before_filesystem_io() {
+        let temp = std::env::temp_dir().join(format!("sea_unc_scope_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp);
+        let scope = AllowedFolderScope::from_folders(vec![temp.clone()]);
+        let protected = Vec::new();
+
+        let started = Instant::now();
+        let res = resolve_shell_working_dir(
+            Some(r"\\attacker.invalid\share"),
+            &scope,
+            Some(&temp),
+            &protected,
+        );
+        assert!(res.is_err(), "unapproved UNC working_dir must be rejected");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "UNC rejection must happen immediately without SMB network timeout"
+        );
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn read_text_file_preserves_utf8_encoding_when_truncated_mid_multibyte_char()
+    -> Result<(), String> {
+        let temp = std::env::temp_dir().join(format!("sea_read_utf8_trunc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        // 3 バイト文字「あ」を 120 個（360 バイト）書き込み、256 バイト上限で途中切断させる
+        let jp_file = temp.join("jp_notes.txt");
+        fs::write(&jp_file, "あ".repeat(120)).map_err(|e| e.to_string())?;
+
+        let scope = AllowedFolderScope::from_folders(vec![temp.clone()]);
+        let mut sandbox = DraftSandbox::new(ProjectDocument::new("utf8_trunc"));
+        let settings = AgentRuntimeSettings::default();
+        let mut last_call = None;
+        let mut progress = |_: &str| {};
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_call,
+            cancelled: None,
+            on_progress: &mut progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: Some(&temp),
+        };
+
+        let res = execute_read_text_file(
+            &json!({ "path": jp_file.display().to_string(), "max_bytes": 256 }),
+            &mut ctx,
+        )?;
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["encoding"], "utf-8");
+        assert!(
+            res["content"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("ああ"))
+        );
+
+        let _ = fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    #[test]
+    fn shell_gate_preview_matches_effective_shell_and_grandchild_timeout_returns_promptly()
+    -> Result<(), String> {
+        let temp = std::env::temp_dir().join(format!("sea_shell_timeout_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+        let scope = AllowedFolderScope::from_folders(vec![temp.clone()]);
+
+        let effective = resolve_effective_shell(ShellKind::Powershell)?;
+        let gate = evaluate_shell_tool_gate(
+            &json!({ "command": "echo hi", "shell": "powershell" }),
+            &scope,
+            Some(&temp),
+            &AgentRuntimeSettings {
+                shell_approval_mode: ShellExecutionApprovalMode::AlwaysAsk,
+                ..AgentRuntimeSettings::default()
+            },
+        );
+        match gate {
+            ShellApprovalDecision::RequireApproval(preview) => {
+                assert_eq!(preview.shell, effective.as_str());
+            }
+            other => return Err(format!("expected RequireApproval, got {other:?}")),
+        }
+
+        // 孫プロセスを起動した状態で短いタイムアウトを発生させ、パイプ保持によるハングなしに返却されること
+        let sleep_cmd = if cfg!(target_os = "windows") {
+            "Start-Process -NoNewWindow powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30'; Start-Sleep -Seconds 30"
+        } else {
+            "(sleep 30) & sleep 30"
+        };
+        let (program, prog_args) = build_shell_command_invocation(effective, sleep_cmd)?;
+        let started = Instant::now();
+        let outcome = spawn_and_wait_shell_process(
+            &program,
+            &prog_args,
+            &temp,
+            Duration::from_millis(400),
+            None,
+        )?;
+        assert!(outcome.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "timed out shell with grandchild must return promptly, took {:?}",
+            started.elapsed()
+        );
 
         let _ = fs::remove_dir_all(&temp);
         Ok(())

@@ -143,12 +143,14 @@ fn batch_delete_clips_resolves_subtitle_overlap_and_folder_tools_work()
             .is_some_and(|s| s.contains("春の思い出"))
     );
 
-    // 3) install_google_font が空ファミリを拒否すること
+    // 3) install_google_font が空ファミリを拒否し、reload_user_downloaded_fonts が正常応答すること
     assert!(
         registry
             .execute("install_google_font", &json!({ "family": "   " }), &mut ctx)
             .is_err()
     );
+    let reload_res = registry.execute("reload_user_downloaded_fonts", &json!({}), &mut ctx)?;
+    assert_eq!(reload_res["status"], "reloaded");
     Ok(())
 }
 
@@ -186,6 +188,11 @@ fn agent_host_run_shell_command_approval_blocked_and_deny_flow()
         assert!(req.tools.iter().any(|t| t.name == "read_text_file"));
         assert!(req.tools.iter().any(|t| t.name == "batch_delete_clips"));
         assert!(req.tools.iter().any(|t| t.name == "install_google_font"));
+        assert!(
+            req.tools
+                .iter()
+                .any(|t| t.name == "reload_user_downloaded_fonts")
+        );
         match idx {
             0 => Ok(AiAgentTurnResponse {
                 text: None,

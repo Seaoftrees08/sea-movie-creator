@@ -1099,21 +1099,17 @@ pub fn execute_batch_update_clips(
     }))
 }
 
-/// 既存 `bulk_edit` 共通 `filter` 構造で対象クリップを安全に一括削除する（`batch_delete_clips`）。
-///
-/// 全削除事故を防ぐため、肯定的な絞り込み条件（`clip_ids` / `layer_ids` / `layer_names` /
-/// `include_name_prefixes` / `time_range_frames` / `kinds`）を 1 つ以上必須とし、
-/// 空フィルタおよび `exclude_name_prefixes` 単体指定はエラーで拒否する。
-/// ロック済みレイヤーおよび `ManualEditProtection`・ホスト側ロック保護対象は削除せずスキップ報告する。
-///
-/// # Errors
-///
-/// フィルタ未指定・肯定条件なし・不正な `kinds`・コマンド適用失敗時にエラーを返す。
-#[allow(clippy::too_many_lines)]
-pub fn execute_batch_delete_clips(
-    args: &Value,
-    ctx: &mut ToolExecutionContext<'_>,
-) -> Result<Value, String> {
+struct ParsedDeleteFilter {
+    clip_ids: Option<Vec<String>>,
+    layer_ids: Option<Vec<String>>,
+    layer_names: Option<Vec<String>>,
+    inc_prefixes: Option<Vec<String>>,
+    exc_prefixes: Option<Vec<String>>,
+    time_range: Option<TimeRangeFilter>,
+    kinds: Option<Vec<String>>,
+}
+
+fn parse_delete_filter(args: &Value) -> Result<ParsedDeleteFilter, String> {
     let Some(f) = args.get("filter").and_then(Value::as_object) else {
         return Err(
             "batch_delete_clips: `filter` object with at least one positive selector is required"
@@ -1121,8 +1117,6 @@ pub fn execute_batch_delete_clips(
         );
     };
     let filter_val = Value::Object(f.clone());
-    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-
     let clip_ids = parse_string_list(filter_val.get("clip_ids"), "filter.clip_ids")?;
     let layer_ids = parse_string_list(filter_val.get("layer_ids"), "filter.layer_ids")?;
     let layer_names = parse_string_list(filter_val.get("layer_names"), "filter.layer_names")?;
@@ -1162,34 +1156,84 @@ pub fn execute_batch_delete_clips(
         );
     }
 
-    // ホスト側ロック台帳に紐づく保護対象クリップ ID 集合を事前構築
-    let mut host_protected_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    for (scene_id, mapped_clips) in ctx.sandbox.scene_clip_map() {
-        let scene_locked = ctx.sandbox.locked_scene_subtitles().contains_key(scene_id)
-            || ctx.sandbox.locked_scene_assets().contains_key(scene_id);
-        if scene_locked {
+    Ok(ParsedDeleteFilter {
+        clip_ids,
+        layer_ids,
+        layer_names,
+        inc_prefixes,
+        exc_prefixes,
+        time_range,
+        kinds,
+    })
+}
+
+fn collect_host_locked_clip_sets(
+    sandbox: &crate::ai::toolbox::DraftSandbox,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    // 字幕ロック（locked_scene_subtitles）とアセットロック（locked_scene_assets）を分離管理し、
+    // アセットロック中シーンの重複字幕削除などを無関係に阻害しないようにする。
+    let mut locked_subtitle_clip_ids = std::collections::HashSet::new();
+    let mut locked_asset_clip_ids = std::collections::HashSet::new();
+    for (scene_id, mapped_clips) in sandbox.scene_clip_map() {
+        if sandbox.locked_scene_subtitles().contains_key(scene_id) {
             for cid in mapped_clips {
-                host_protected_ids.insert(cid.clone());
+                locked_subtitle_clip_ids.insert(cid.clone());
+            }
+        }
+        if sandbox.locked_scene_assets().contains_key(scene_id) {
+            for cid in mapped_clips {
+                locked_asset_clip_ids.insert(cid.clone());
             }
         }
     }
+    (locked_subtitle_clip_ids, locked_asset_clip_ids)
+}
 
-    let doc = ctx.sandbox.draft_document().clone();
-    let mut commands = Vec::new();
-    let mut deleted_clip_ids = Vec::new();
-    let mut skipped_protected_ids = Vec::new();
-    let mut skipped_locked_ids = Vec::new();
+fn parse_expected_draft_revision(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("expected_draft_revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            "batch_delete_clips: invalid expected_draft_revision (must be a non-negative integer)"
+                .to_owned()
+        }),
+    }
+}
+
+struct BatchDeletePlan {
+    commands: Vec<EditCommand>,
+    deleted_clip_ids: Vec<String>,
+    skipped_protected_ids: Vec<String>,
+    skipped_locked_ids: Vec<String>,
+}
+
+fn collect_batch_delete_plan(
+    doc: &crate::timeline::document::ProjectDocument,
+    filter: &ParsedDeleteFilter,
+    ctx: &ToolExecutionContext<'_>,
+) -> BatchDeletePlan {
+    let (locked_subtitle_clip_ids, locked_asset_clip_ids) =
+        collect_host_locked_clip_sets(ctx.sandbox);
+    let mut plan = BatchDeletePlan {
+        commands: Vec::new(),
+        deleted_clip_ids: Vec::new(),
+        skipped_protected_ids: Vec::new(),
+        skipped_locked_ids: Vec::new(),
+    };
 
     for layer in &doc.layers {
         let layer_id_str = layer.id.to_string();
-        if layer_ids
+        if filter
+            .layer_ids
             .as_ref()
             .is_some_and(|list| !list.iter().any(|id| id == &layer_id_str))
         {
             continue;
         }
-        if layer_names
+        if filter
+            .layer_names
             .as_ref()
             .is_some_and(|list| !list.iter().any(|n| n.eq_ignore_ascii_case(&layer.name)))
         {
@@ -1197,48 +1241,12 @@ pub fn execute_batch_delete_clips(
         }
 
         for clip in &layer.clips {
+            if !clip_matches_delete_filter(clip, filter) {
+                continue;
+            }
             let clip_id_str = clip.id.to_string();
-            if clip_ids
-                .as_ref()
-                .is_some_and(|list| !list.iter().any(|id| id == &clip_id_str))
-            {
-                continue;
-            }
-            let clip_kind_str = match clip.kind {
-                ClipKind::Image { .. } => "image",
-                ClipKind::Video { .. } => "video",
-                ClipKind::Audio { .. } => "audio",
-                ClipKind::Subtitle(_) => "subtitle",
-            };
-            if kinds.as_ref().is_some_and(|list| {
-                !list
-                    .iter()
-                    .any(|k| k.trim().eq_ignore_ascii_case(clip_kind_str))
-            }) {
-                continue;
-            }
-            if inc_prefixes
-                .as_ref()
-                .is_some_and(|list| !list.iter().any(|p| clip.name.starts_with(p)))
-            {
-                continue;
-            }
-            if exc_prefixes
-                .as_ref()
-                .is_some_and(|list| list.iter().any(|p| clip.name.starts_with(p)))
-            {
-                continue;
-            }
-            if let Some(tr) = time_range {
-                let start = clip.timeline_start.get();
-                let end = start.saturating_add(clip.duration.get());
-                if !tr.overlaps(start, end) {
-                    continue;
-                }
-            }
-
             if layer.locked {
-                skipped_locked_ids.push(clip_id_str);
+                plan.skipped_locked_ids.push(clip_id_str);
                 continue;
             }
             let is_brief_protected = ctx.confirmed_brief.is_some_and(|brief| {
@@ -1254,30 +1262,130 @@ pub fn execute_batch_delete_clips(
                     .any(|t| t.trim() == sub.text.trim()));
                 by_id || by_text
             });
-            if is_brief_protected || host_protected_ids.contains(&clip_id_str) {
-                skipped_protected_ids.push(clip_id_str);
+            let is_host_protected = match clip.kind {
+                ClipKind::Subtitle(_) => locked_subtitle_clip_ids.contains(&clip_id_str),
+                ClipKind::Image { .. } | ClipKind::Video { .. } | ClipKind::Audio { .. } => {
+                    locked_asset_clip_ids.contains(&clip_id_str)
+                }
+            };
+            if is_brief_protected || is_host_protected {
+                plan.skipped_protected_ids.push(clip_id_str);
                 continue;
             }
 
-            commands.push(EditCommand::RemoveClip {
+            plan.commands.push(EditCommand::RemoveClip {
                 clip_id: ClipRef::Id(clip.id.clone()),
             });
-            deleted_clip_ids.push(clip_id_str);
+            plan.deleted_clip_ids.push(clip_id_str);
         }
     }
+    plan
+}
 
-    if !dry_run && !commands.is_empty() {
-        ctx.sandbox
-            .apply_command_atomic(EditCommand::Batch { commands })?;
+fn clip_matches_delete_filter(
+    clip: &crate::timeline::document::Clip,
+    filter: &ParsedDeleteFilter,
+) -> bool {
+    let clip_id_str = clip.id.to_string();
+    if filter
+        .clip_ids
+        .as_ref()
+        .is_some_and(|list| !list.iter().any(|id| id == &clip_id_str))
+    {
+        return false;
+    }
+    let clip_kind_str = match clip.kind {
+        ClipKind::Image { .. } => "image",
+        ClipKind::Video { .. } => "video",
+        ClipKind::Audio { .. } => "audio",
+        ClipKind::Subtitle(_) => "subtitle",
+    };
+    if filter.kinds.as_ref().is_some_and(|list| {
+        !list
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(clip_kind_str))
+    }) {
+        return false;
+    }
+    if filter
+        .inc_prefixes
+        .as_ref()
+        .is_some_and(|list| !list.iter().any(|p| clip.name.starts_with(p)))
+    {
+        return false;
+    }
+    if filter
+        .exc_prefixes
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|p| clip.name.starts_with(p)))
+    {
+        return false;
+    }
+    if let Some(tr) = filter.time_range {
+        let start = clip.timeline_start.get();
+        let end = start.saturating_add(clip.duration.get());
+        if !tr.overlaps(start, end) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 既存 `bulk_edit` 共通 `filter` 構造で対象クリップを安全に一括削除する（`batch_delete_clips`）。
+///
+/// 全削除事故を防ぐため、肯定的な絞り込み条件（`clip_ids` / `layer_ids` / `layer_names` /
+/// `include_name_prefixes` / `time_range_frames` / `kinds`）を 1 つ以上必須とし、
+/// 空フィルタおよび `exclude_name_prefixes` 単体指定はエラーで拒否する。
+/// ロック済みレイヤーおよび `ManualEditProtection`・ホスト側ロック保護対象は削除せずスキップ報告する。
+///
+/// # Errors
+///
+/// フィルタ未指定・肯定条件なし・不正な `kinds`・リビジョン不一致・コマンド適用失敗時にエラーを返す。
+pub fn execute_batch_delete_clips(
+    args: &Value,
+    ctx: &mut ToolExecutionContext<'_>,
+) -> Result<Value, String> {
+    let filter = parse_delete_filter(args)?;
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    let expected_rev = parse_expected_draft_revision(args)?;
+    let op_id = args.get("operation_id").and_then(Value::as_str);
+
+    let fingerprint = if dry_run {
+        None
+    } else {
+        let fp =
+            crate::ai::toolbox::DraftSandbox::operation_fingerprint("batch_delete_clips", args)?;
+        if let Some(replayed) =
+            ctx.sandbox
+                .check_or_replay_operation("batch_delete_clips", op_id, &fp)?
+        {
+            return Ok(replayed);
+        }
+        Some(fp)
+    };
+    ctx.sandbox.check_expected_revision(expected_rev)?;
+
+    let doc = ctx.sandbox.draft_document().clone();
+    let plan = collect_batch_delete_plan(&doc, &filter, ctx);
+
+    if !dry_run && !plan.commands.is_empty() {
+        ctx.sandbox.apply_command_atomic(EditCommand::Batch {
+            commands: plan.commands,
+        })?;
     }
 
-    Ok(json!({
+    let result = json!({
         "dry_run": dry_run,
-        "deleted_count": deleted_clip_ids.len(),
-        "deleted_clip_ids": deleted_clip_ids,
-        "skipped_protected_ids": skipped_protected_ids,
-        "skipped_locked_ids": skipped_locked_ids,
-    }))
+        "deleted_count": plan.deleted_clip_ids.len(),
+        "deleted_clip_ids": plan.deleted_clip_ids,
+        "skipped_protected_ids": plan.skipped_protected_ids,
+        "skipped_locked_ids": plan.skipped_locked_ids,
+    });
+    if let Some(fp) = fingerprint {
+        ctx.sandbox
+            .record_operation("batch_delete_clips", op_id, fp, result.clone());
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1667,6 +1775,156 @@ mod tests {
                 .any(|c| c.id.as_str() == "c_sub_2")
         );
         assert_eq!(ctx.sandbox.draft_document().layers[1].clips.len(), 1);
+        Ok(())
+    }
+
+    fn build_scene_locked_delete_sandbox()
+    -> Result<crate::ai::toolbox::DraftSandbox, Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+
+        use crate::ai::toolbox::DraftSandbox;
+        use crate::core::ids::{AssetId, ClipId, LayerId};
+        use crate::core::time::{FrameCount, FrameIndex};
+        use crate::media::visual_properties::{SubtitleProperties, VisualProperties};
+        use crate::timeline::document::{
+            Asset, AssetKind, AssetPath, AssetStatus, Clip, ClipKind, Layer, ProjectDocument,
+        };
+
+        let mut doc = ProjectDocument::new("delete_locks_and_idempotency");
+        doc.assets.push(Asset {
+            id: AssetId::new("a_img")?,
+            name: "photo.jpg".to_owned(),
+            kind: AssetKind::Image {
+                width: 1280,
+                height: 720,
+            },
+            path: AssetPath::new(Some("photo.jpg".to_owned()), None),
+            status: AssetStatus::Available,
+        });
+
+        let mut layer = Layer::new(LayerId::new("L_SCENE")?, "SceneLayer");
+        let make_clip =
+            |id: &str, name: &str, start: u64, kind: ClipKind| -> Result<Clip, String> {
+                Ok(Clip {
+                    id: ClipId::new(id).map_err(|e| e.to_string())?,
+                    name: name.to_owned(),
+                    timeline_start: FrameIndex::new(start),
+                    duration: FrameCount::new(120).map_err(|e| e.to_string())?,
+                    effect_offset_frames: 0,
+                    effect_duration_frames: None,
+                    midpoints: Vec::new(),
+                    kind,
+                })
+            };
+        layer.clips.push(make_clip(
+            "c_img_s1",
+            "Scene1 Photo",
+            0,
+            ClipKind::Image {
+                asset_id: AssetId::new("a_img")?,
+                visual: VisualProperties::default(),
+            },
+        )?);
+        layer.clips.push(make_clip(
+            "c_sub_s1",
+            "Scene1 Dup Sub",
+            0,
+            ClipKind::Subtitle(SubtitleProperties::new("重複字幕")),
+        )?);
+        layer.clips.push(make_clip(
+            "c_sub_s2",
+            "Scene2 Locked Sub",
+            120,
+            ClipKind::Subtitle(SubtitleProperties::new("確定字幕")),
+        )?);
+        layer.clips.push(make_clip(
+            "c_img_s2",
+            "Scene2 Photo",
+            120,
+            ClipKind::Image {
+                asset_id: AssetId::new("a_img")?,
+                visual: VisualProperties::default(),
+            },
+        )?);
+        doc.layers.push(layer);
+
+        let mut sandbox = DraftSandbox::new(doc);
+        let mut scene_map = HashMap::new();
+        scene_map.insert(
+            "scene_1".to_owned(),
+            vec!["c_img_s1".to_owned(), "c_sub_s1".to_owned()],
+        );
+        scene_map.insert(
+            "scene_2".to_owned(),
+            vec!["c_sub_s2".to_owned(), "c_img_s2".to_owned()],
+        );
+        sandbox.set_scene_clip_map(scene_map);
+        // scene_1 はアセットのみロック、scene_2 は字幕のみロック
+        sandbox.lock_scene_assets("scene_1", vec!["a_img".to_owned()]);
+        sandbox.lock_scene_subtitle("scene_2", "確定字幕");
+        Ok(sandbox)
+    }
+
+    #[test]
+    fn batch_delete_clips_enforces_revision_idempotency_and_separates_scene_lock_kinds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::ai::media_inspector::AllowedFolderScope;
+        use crate::ai::provider::AgentRuntimeSettings;
+
+        let mut sandbox = build_scene_locked_delete_sandbox()?;
+        let scope = AllowedFolderScope::default();
+        let settings = AgentRuntimeSettings::default();
+        let mut last_call = None;
+        let mut progress = |_: &str| {};
+        let mut ctx = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_call,
+            cancelled: None,
+            on_progress: &mut progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+
+        // 1) expected_draft_revision 不一致はエラーになり削除されない
+        let wrong_rev = execute_batch_delete_clips(
+            &json!({
+                "filter": { "clip_ids": ["c_sub_s1"] },
+                "expected_draft_revision": 99
+            }),
+            &mut ctx,
+        );
+        assert!(wrong_rev.is_err());
+        assert_eq!(ctx.sandbox.draft_document().layers[0].clips.len(), 4);
+
+        // 2) scene_1 はアセットロック中だが同シーンの不要字幕は削除でき、画像は skipped_protected_ids に入る
+        let delete_payload = json!({
+            "filter": { "clip_ids": ["c_img_s1", "c_sub_s1", "c_sub_s2", "c_img_s2"] },
+            "expected_draft_revision": 0,
+            "operation_id": "op_del_1"
+        });
+        let first_response = execute_batch_delete_clips(&delete_payload, &mut ctx)?;
+        assert_eq!(first_response["deleted_count"], 2);
+        assert_eq!(
+            first_response["deleted_clip_ids"],
+            json!(["c_sub_s1", "c_img_s2"])
+        );
+        assert_eq!(
+            first_response["skipped_protected_ids"],
+            json!(["c_img_s1", "c_sub_s2"])
+        );
+        assert_eq!(ctx.sandbox.draft_document().layers[0].clips.len(), 2);
+
+        // 3) 同一 operation_id 再送時はリビジョンが進んでいても二重削除せず初回結果をリプレイする
+        let replay_response = execute_batch_delete_clips(&delete_payload, &mut ctx)?;
+        assert_eq!(replay_response, first_response);
+        assert_eq!(ctx.sandbox.draft_document().layers[0].clips.len(), 2);
         Ok(())
     }
 }
