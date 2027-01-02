@@ -2539,14 +2539,77 @@ mod tests {
             );
             let root_defs = desc.input_schema.get("$defs").and_then(Value::as_object);
             for (ref_path, ref_str) in refs {
-                if let Some(def_name) = ref_str.strip_prefix("#/$defs/") {
-                    assert!(
-                        root_defs.is_some_and(|m| m.contains_key(def_name)),
-                        "tool `{}` at `{ref_path}` references undefined schema `{ref_str}`",
-                        desc.name
-                    );
-                }
+                let resolved = ref_str
+                    .strip_prefix("#/$defs/")
+                    .is_some_and(|def_name| root_defs.is_some_and(|m| m.contains_key(def_name)));
+                assert!(
+                    resolved,
+                    "tool `{}` at `{ref_path}` references invalid or undefined schema `{ref_str}`",
+                    desc.name
+                );
             }
         }
+    }
+
+    #[test]
+    fn validate_creative_brief_falls_back_to_hosted_brief_on_null() -> Result<(), String> {
+        let registry = HostToolRegistry::with_builtin_tools();
+        let scope = AllowedFolderScope::default();
+        let settings = AgentRuntimeSettings::default();
+        let mut sandbox = DraftSandbox::new(ProjectDocument::new("null_brief_test"));
+        let mut last_at = None;
+        let mut progress = |_: &str| {};
+        let hosted_brief = CreativeBrief {
+            target_duration_seconds: Some(150.0),
+            ..CreativeBrief::default()
+        };
+
+        let mut ctx_with_brief = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: Some(&hosted_brief),
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_at,
+            cancelled: None,
+            on_progress: &mut progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        let res = registry.execute(
+            "validate_creative_brief",
+            &json!({ "brief": null }),
+            &mut ctx_with_brief,
+        )?;
+        assert_eq!(res["valid"], true);
+
+        let mut ctx_without_brief = ToolExecutionContext {
+            folder_scope: &scope,
+            sandbox: &mut sandbox,
+            llm_provider: None,
+            llm_model_name: None,
+            vision_audit_cache: None,
+            confirmed_brief: None,
+            runtime_settings: &settings,
+            last_llm_call_at: &mut last_at,
+            cancelled: None,
+            on_progress: &mut progress,
+            on_usage: None,
+            extra_extensions: Vec::new(),
+            project_dir: None,
+        };
+        let err = registry
+            .execute(
+                "validate_creative_brief",
+                &json!({ "brief": null }),
+                &mut ctx_without_brief,
+            )
+            .err()
+            .ok_or("expected error when both brief=null and confirmed_brief=None")?;
+        assert!(err.contains("requires"), "unexpected error: {err}");
+        Ok(())
     }
 }

@@ -1256,7 +1256,7 @@ pub fn execute_validate_creative_brief(
     args: &Value,
     ctx: &ToolExecutionContext<'_>,
 ) -> Result<Value, String> {
-    let brief: CreativeBrief = if let Some(b_val) = args.get("brief") {
+    let brief: CreativeBrief = if let Some(b_val) = args.get("brief").filter(|v| !v.is_null()) {
         serde_json::from_value(b_val.clone()).map_err(|e| format!("invalid creative brief: {e}"))?
     } else if let Some(hosted) = ctx.confirmed_brief {
         hosted.clone()

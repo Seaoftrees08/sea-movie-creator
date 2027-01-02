@@ -60,11 +60,19 @@ pub struct GeminiProvider {
     label: String,
 }
 
+fn normalize_gemini_model_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("models/").unwrap_or(trimmed)
+}
+
 impl GeminiProvider {
     /// 設定から Gemini プロバイダを生成する。
     #[must_use]
     pub fn new(config: GeminiConfig) -> Self {
-        let label = format!("Google Gemini ({})", config.model);
+        let label = format!(
+            "Google Gemini ({})",
+            normalize_gemini_model_id(&config.model)
+        );
         Self { config, label }
     }
 
@@ -105,13 +113,17 @@ impl GeminiProvider {
     }
 
     fn normalized_model_id(&self) -> &str {
-        let trimmed = self.config.model.trim();
-        trimmed.strip_prefix("models/").unwrap_or(trimmed)
+        normalize_gemini_model_id(&self.config.model)
+    }
+
+    fn is_modern_gemini(&self) -> bool {
+        let lower_model = self.normalized_model_id().to_ascii_lowercase();
+        lower_model.contains("gemini-3") || lower_model.contains("gemini-4")
     }
 
     fn apply_thinking_config(&self, gen_cfg: &mut Value) {
         let lower_model = self.normalized_model_id().to_ascii_lowercase();
-        let is_modern_gemini = lower_model.contains("gemini-3") || lower_model.contains("gemini-4");
+        let is_modern_gemini = self.is_modern_gemini();
         let is_thinking_capable = is_modern_gemini
             || lower_model.contains("gemini-2.5")
             || lower_model.contains("thinking");
@@ -187,8 +199,7 @@ impl GeminiProvider {
             }));
         }
 
-        let lower_model = self.config.model.to_ascii_lowercase();
-        let is_modern_gemini = lower_model.contains("gemini-3") || lower_model.contains("gemini-4");
+        let is_modern_gemini = self.is_modern_gemini();
         let mut gen_cfg = json!({});
         if let Some(temp) = request.temperature {
             gen_cfg["temperature"] = json!(temp);
@@ -317,7 +328,7 @@ impl AiProvider for GeminiProvider {
 
         let response = AiResponse {
             raw_text,
-            model: self.config.model.clone(),
+            model: self.normalized_model_id().to_owned(),
             usage: sse_usage.or(sync_usage),
         };
         on_event(AiStreamEvent::Completed(response.clone()));
@@ -383,7 +394,7 @@ impl AiProvider for GeminiProvider {
                     text: (!state.text_buf.is_empty()).then_some(state.text_buf),
                     thinking_blocks: state.thinking_blocks,
                     tool_calls: state.tool_calls,
-                    model: self.config.model.clone(),
+                    model: self.normalized_model_id().to_owned(),
                     finish_reason: state.finish_reason,
                     usage: state.usage,
                 })
@@ -391,7 +402,7 @@ impl AiProvider for GeminiProvider {
             |(_, evt_cb), json_val| {
                 let parsed = parse_gemini_agent_response_with_events(
                     json_val,
-                    &self.config.model,
+                    self.normalized_model_id(),
                     Some(evt_cb),
                 )?;
                 if let Some(txt) = parsed.text.as_ref().filter(|s| !s.is_empty()) {
@@ -574,10 +585,13 @@ fn process_gemini_streaming_payload(
 }
 
 /// Gemini API (`parametersJsonSchema` / `responseJsonSchema`) 向けに、
-/// ネストされた `$defs` / `definitions` をルート `$defs` へ引き上げ、子オブジェクト内の `$schema` を除去する。
+/// ネストされた `$defs` / `definitions` およびルート `definitions` をルート `$defs` へ引き上げ、
+/// `#/definitions/...` 参照を `#/$defs/...` へ書き換え、子オブジェクト内の `$schema` を除去する。
+///
+/// 異なるサブスキーマ間で同名の定義が衝突した場合は、ルート `$defs` または先に出現した定義を優先する。
 fn normalize_gemini_json_schema(schema: &Value) -> Value {
     let mut hoisted_defs = serde_json::Map::new();
-    let mut normalized = hoist_nested_defs(schema, true, &mut hoisted_defs);
+    let mut normalized = hoist_schema_node(schema, true, &mut hoisted_defs);
     if !hoisted_defs.is_empty()
         && let Some(root_obj) = normalized.as_object_mut()
     {
@@ -593,7 +607,7 @@ fn normalize_gemini_json_schema(schema: &Value) -> Value {
     normalized
 }
 
-fn hoist_nested_defs(
+fn hoist_schema_node(
     node: &Value,
     is_root: bool,
     hoisted: &mut serde_json::Map<String, Value>,
@@ -605,15 +619,6 @@ fn hoist_nested_defs(
                 if !is_root && key == "$schema" {
                     continue;
                 }
-                if !is_root && (key == "$defs" || key == "definitions") {
-                    if let Some(defs_map) = val.as_object() {
-                        for (def_name, def_val) in defs_map {
-                            let clean_def = hoist_nested_defs(def_val, false, hoisted);
-                            hoisted.entry(def_name.clone()).or_insert(clean_def);
-                        }
-                    }
-                    continue;
-                }
                 // ルート $defs 自体は定義エントリを保持しつつ、その中の再ネストだけ引き上げる
                 if is_root && key == "$defs" {
                     if let Some(defs_map) = val.as_object() {
@@ -621,20 +626,64 @@ fn hoist_nested_defs(
                         for (def_name, def_val) in defs_map {
                             clean_defs.insert(
                                 def_name.clone(),
-                                hoist_nested_defs(def_val, false, hoisted),
+                                hoist_schema_node(def_val, false, hoisted),
                             );
                         }
                         out.insert(key.clone(), Value::Object(clean_defs));
                     }
                     continue;
                 }
-                out.insert(key.clone(), hoist_nested_defs(val, false, hoisted));
+                if key == "definitions" || (!is_root && key == "$defs") {
+                    if let Some(defs_map) = val.as_object() {
+                        for (def_name, def_val) in defs_map {
+                            let clean_def = hoist_schema_node(def_val, false, hoisted);
+                            hoisted.entry(def_name.clone()).or_insert(clean_def);
+                        }
+                    }
+                    continue;
+                }
+                if key == "$ref" {
+                    let rewritten = val
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("#/definitions/"))
+                        .map_or_else(
+                            || val.clone(),
+                            |suffix| Value::String(format!("#/$defs/{suffix}")),
+                        );
+                    out.insert(key.clone(), rewritten);
+                    continue;
+                }
+                // 名前→スキーマ辞書は、ユーザー定義のプロパティ名（definitions / $defs / $schema 等）を保持して値のみ再帰する
+                if matches!(
+                    key.as_str(),
+                    "properties" | "patternProperties" | "dependentSchemas"
+                ) {
+                    if let Some(dict_map) = val.as_object() {
+                        let mut clean_dict = serde_json::Map::with_capacity(dict_map.len());
+                        for (prop_name, prop_schema) in dict_map {
+                            clean_dict.insert(
+                                prop_name.clone(),
+                                hoist_schema_node(prop_schema, false, hoisted),
+                            );
+                        }
+                        out.insert(key.clone(), Value::Object(clean_dict));
+                    } else {
+                        out.insert(key.clone(), val.clone());
+                    }
+                    continue;
+                }
+                // JSON リテラル値を持つキーワードはスキーマノードではないためそのまま保持する
+                if matches!(key.as_str(), "const" | "default" | "enum" | "examples") {
+                    out.insert(key.clone(), val.clone());
+                    continue;
+                }
+                out.insert(key.clone(), hoist_schema_node(val, false, hoisted));
             }
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|item| hoist_nested_defs(item, false, hoisted))
+                .map(|item| hoist_schema_node(item, false, hoisted))
                 .collect(),
         ),
         other => other.clone(),
@@ -1283,6 +1332,85 @@ mod tests {
                 .is_none()
         );
         assert!(normalized["$defs"].get("KenBurnsMotion").is_some());
+    }
+
+    #[test]
+    fn normalize_gemini_schema_rewrites_definitions_refs_and_preserves_property_names() {
+        let schema = json!({
+            "type": "object",
+            "definitions": {
+                "RootType": { "type": "string" }
+            },
+            "properties": {
+                "root_ref": { "$ref": "#/definitions/RootType" },
+                "nested": {
+                    "type": "object",
+                    "definitions": {
+                        "NestedType": { "type": "integer" }
+                    },
+                    "properties": {
+                        "value": { "$ref": "#/definitions/NestedType" }
+                    }
+                },
+                "definitions": { "type": "string" },
+                "$defs": { "type": "object" },
+                "$schema": { "type": "string" }
+            }
+        });
+        let normalized = normalize_gemini_json_schema(&schema);
+        assert!(normalized.get("definitions").is_none());
+        assert!(
+            normalized["properties"]["nested"]
+                .get("definitions")
+                .is_none()
+        );
+        assert_eq!(normalized["$defs"]["RootType"]["type"], json!("string"));
+        assert_eq!(normalized["$defs"]["NestedType"]["type"], json!("integer"));
+        assert!(normalized["$defs"].get("type").is_none());
+        assert_eq!(
+            normalized["properties"]["root_ref"]["$ref"],
+            json!("#/$defs/RootType")
+        );
+        assert_eq!(
+            normalized["properties"]["nested"]["properties"]["value"]["$ref"],
+            json!("#/$defs/NestedType")
+        );
+        assert_eq!(
+            normalized["properties"]["definitions"]["type"],
+            json!("string")
+        );
+        assert_eq!(normalized["properties"]["$defs"]["type"], json!("object"));
+        assert_eq!(normalized["properties"]["$schema"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn build_agent_request_body_handles_models_prefix_for_modern_gemini() {
+        let provider = GeminiProvider::new(
+            GeminiConfig::new("models/gemini-3.0-pro", None)
+                .with_thinking_level(AiThinkingLevel::High),
+        );
+        assert_eq!(provider.display_name(), "Google Gemini (gemini-3.0-pro)");
+        let req = AiAgentTurnRequest {
+            system_prompt: "S".to_owned(),
+            messages: vec![AiTurnMessage::User {
+                parts: vec![AiContentPart::Text {
+                    text: "hi".to_owned(),
+                }],
+            }],
+            tools: Vec::new(),
+            response_json_schema: None,
+            temperature: None,
+        };
+        let body = provider.build_agent_request_body(&req);
+        assert!(body["generationConfig"].get("temperature").is_none());
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            json!("HIGH")
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            json!(true)
+        );
     }
 
     #[test]
