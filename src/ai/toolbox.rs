@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use schemars::schema_for;
+use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1359,14 +1359,28 @@ fn build_filename_fallback_analysis(path: &str) -> Value {
     })
 }
 
+const fn default_replace_draft() -> bool {
+    true
+}
+
+/// `compile_movie_blueprint` ツールの引数スキーマ（`$defs` をルートへ出力するためラップする）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct CompileMovieBlueprintArgs {
+    /// 展開対象の映画構成ブループリント。
+    blueprint: MovieBlueprint,
+    /// `true` の場合は現在の下書きをライブドキュメント基点から置き換える。
+    #[serde(default = "default_replace_draft")]
+    replace_draft: bool,
+}
+
 struct CompileMovieBlueprintTool;
 
 impl AgentTool for CompileMovieBlueprintTool {
     fn descriptor(&self) -> AgentToolDescriptor {
-        static BLUEPRINT_SCHEMA: OnceLock<Value> = OnceLock::new();
-        let blueprint_schema = BLUEPRINT_SCHEMA
+        static INPUT_SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = INPUT_SCHEMA
             .get_or_init(|| {
-                serde_json::to_value(schema_for!(MovieBlueprint))
+                serde_json::to_value(schema_for!(CompileMovieBlueprintArgs))
                     .unwrap_or_else(|_| json!({ "type": "object" }))
             })
             .clone();
@@ -1376,14 +1390,7 @@ impl AgentTool for CompileMovieBlueprintTool {
             description: "MovieBlueprint（目標総尺・タイトル・スライド字幕・モーション・BGM）から厳密なタイムライン EditCommand::Batch を生成して DraftSandbox へ展開・検証します。".to_owned(),
             safety_class: ToolSafetyClass::DraftMutation,
             supports_progress: true,
-            input_schema: json!({
-                "type": "object",
-                "required": ["blueprint"],
-                "properties": {
-                    "blueprint": blueprint_schema,
-                    "replace_draft": { "type": "boolean", "default": true }
-                }
-            }),
+            input_schema,
         }
     }
 
@@ -1703,14 +1710,25 @@ impl AgentTool for ValidateDraftPlanTool {
     }
 }
 
+/// `validate_creative_brief` ツールの引数スキーマ（`$defs` をルートへ出力するためラップする）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+struct ValidateCreativeBriefArgs {
+    /// 検証対象の制作要件（省略時はホスト保有要件を使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brief: Option<CreativeBrief>,
+    /// 利用可能なアセット識別子一覧。
+    #[serde(default)]
+    available_asset_keys: Vec<String>,
+}
+
 struct ValidateCreativeBriefTool;
 
 impl AgentTool for ValidateCreativeBriefTool {
     fn descriptor(&self) -> AgentToolDescriptor {
-        static BRIEF_SCHEMA: OnceLock<Value> = OnceLock::new();
-        let brief_schema = BRIEF_SCHEMA
+        static INPUT_SCHEMA: OnceLock<Value> = OnceLock::new();
+        let input_schema = INPUT_SCHEMA
             .get_or_init(|| {
-                serde_json::to_value(schema_for!(CreativeBrief))
+                serde_json::to_value(schema_for!(ValidateCreativeBriefArgs))
                     .unwrap_or_else(|_| json!({ "type": "object" }))
             })
             .clone();
@@ -1720,13 +1738,7 @@ impl AgentTool for ValidateCreativeBriefTool {
             description: "制作要件 (CreativeBrief) の矛盾・禁止素材競合・固定区間超過・写真枚数×最小表示秒数の尺不足を検証し、不足秒数と解決候補を返します。".to_owned(),
             safety_class: ToolSafetyClass::ReadOnly,
             supports_progress: false,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "brief": brief_schema,
-                    "available_asset_keys": { "type": "array", "items": { "type": "string" } }
-                }
-            }),
+            input_schema,
         }
     }
 
@@ -2341,7 +2353,11 @@ mod tests {
             .find_descriptor("validate_creative_brief")
             .ok_or("missing validate_creative_brief")?
             .input_schema;
-        let brief_props = &brief_schema["properties"]["brief"]["properties"];
+        let brief_props = if brief_schema["properties"]["brief"]["properties"].is_object() {
+            &brief_schema["properties"]["brief"]["properties"]
+        } else {
+            &brief_schema["$defs"]["CreativeBrief"]["properties"]
+        };
         assert!(brief_props["target_duration_seconds"].is_object());
         assert!(brief_props["audio_policy"].is_object());
         assert!(brief_props["fixed_segments"].is_object());
@@ -2460,5 +2476,77 @@ mod tests {
             "This model does not support image input"
         ));
         Ok(())
+    }
+
+    fn collect_nested_defs_and_refs(
+        node: &Value,
+        is_root: bool,
+        path: &str,
+        nested_defs: &mut Vec<String>,
+        refs: &mut Vec<(String, String)>,
+    ) {
+        if let Some(obj) = node.as_object() {
+            for (key, val) in obj {
+                if !is_root && (key == "$defs" || key == "definitions") {
+                    nested_defs.push(format!("{path}.{key}"));
+                }
+                if key == "$ref"
+                    && let Some(ref_str) = val.as_str()
+                {
+                    refs.push((path.to_owned(), ref_str.to_owned()));
+                }
+                collect_nested_defs_and_refs(
+                    val,
+                    false,
+                    &format!("{path}.{key}"),
+                    nested_defs,
+                    refs,
+                );
+            }
+        } else if let Some(arr) = node.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                collect_nested_defs_and_refs(
+                    item,
+                    false,
+                    &format!("{path}[{idx}]"),
+                    nested_defs,
+                    refs,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_builtin_tool_schemas_have_valid_root_defs_and_no_dangling_refs() {
+        let registry = HostToolRegistry::with_builtin_tools();
+        let descriptors = registry.list_descriptors();
+        assert!(!descriptors.is_empty());
+
+        for desc in descriptors {
+            let mut nested_defs = Vec::new();
+            let mut refs = Vec::new();
+            collect_nested_defs_and_refs(
+                &desc.input_schema,
+                true,
+                &desc.name,
+                &mut nested_defs,
+                &mut refs,
+            );
+            assert!(
+                nested_defs.is_empty(),
+                "tool `{}` has nested $defs/definitions: {nested_defs:?}",
+                desc.name
+            );
+            let root_defs = desc.input_schema.get("$defs").and_then(Value::as_object);
+            for (ref_path, ref_str) in refs {
+                if let Some(def_name) = ref_str.strip_prefix("#/$defs/") {
+                    assert!(
+                        root_defs.is_some_and(|m| m.contains_key(def_name)),
+                        "tool `{}` at `{ref_path}` references undefined schema `{ref_str}`",
+                        desc.name
+                    );
+                }
+            }
+        }
     }
 }
