@@ -194,6 +194,10 @@ sea-movie-creator mcp --project path/to/project.smc.json
   - `analyze_audio_beats`（`ReadOnly`） / `align_cuts_to_beats`（`DraftMutation`） / `apply_audio_ducking`（`DraftMutation`）: 音声ビート・BPM・音量解析、固定区間保護の許容幅内カット吸着、発話区間フェード付き BGM 自動ダッキング。
   - `analyze_reference_video`（`ReadOnly`）: 参考動画のカット長分布・代表配色・テンポ集計特徴のみを抽出（明示条件が優先）。
   - `detect_video_scenes`（`ReadOnly`）: 動画アセットの指定範囲からシーン境界候補・代表コマ時刻・動きエネルギーを検出。
+  - `batch_delete_clips`（`DraftMutation`）: 既存 `bulk_edit` 共通の `filter` ネスト構造（肯定的な絞り込み条件が 1 つ以上必須・`exclude_name_prefixes` 単体拒否）で不要・重複クリップを一括削除（保護クリップ・ロックレイヤーは自動スキップ、`dry_run` 対応）。
+  - `install_google_font`（`ExternalSideEffect`）: Google Fonts から指定ファミリを取得・登録し、`saved_paths` 配列を返却。
+  - `list_folder_files` / `read_text_file`（`ReadOnly`）: 許可フォルダ（`AllowedFolderScope`）内のファイル一覧・テキストファイル（最大 64 KiB・バイナリ除外・機密マスク済み）をシェル起動なしで安全に取得。
+  - `run_shell_command`（`ExternalSideEffect`・動的承認ゲート連携）: Fail-Closed 静的危険度分類（`ReadOnlySafe` / `ModerateMutation` / `HighRisk` / `Blocked`）と 3 段階承認モード（`auto_safe` / `ask_on_risky` 既定 / `always_ask`、いずれも `Autopilot` より優先）で PowerShell / cmd を実行（API キー・`SEA_SETTINGS_DIR` 環境変数隔離、`-NoProfile -NonInteractive`、`redact_sensitive_text` 出力マスク、承認カード全文表示対応）。
 
 ### 2.5 テスト用フィクスチャ
 

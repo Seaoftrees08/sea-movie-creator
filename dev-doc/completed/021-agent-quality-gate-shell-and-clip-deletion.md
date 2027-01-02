@@ -1,9 +1,9 @@
 # 021 AI 品質ゲート UX・一括クリップ削除・シェル実行＆フォント導入ツール設計書
 
-- **ステータス**: Draft
+- **ステータス**: Implemented
 - **作成日**: 2027-01-02
 - **更新日**: 2027-01-02
-- **関連ドキュメント**: [`README.md`](README.md), [`019-ai-movie-quality.md`](019-ai-movie-quality.md), [`completed/018-agent-harness-bulk-edit-and-selective-audit.md`](completed/018-agent-harness-bulk-edit-and-selective-audit.md), [`completed/020-export-stability-and-debug-logging.md`](completed/020-export-stability-and-debug-logging.md)
+- **関連ドキュメント**: [`README.md`](../README.md), [`019-ai-movie-quality.md`](../019-ai-movie-quality.md), [`018-agent-harness-bulk-edit-and-selective-audit.md`](018-agent-harness-bulk-edit-and-selective-audit.md), [`020-export-stability-and-debug-logging.md`](020-export-stability-and-debug-logging.md)
 
 ## 1. 概要・目的
 
