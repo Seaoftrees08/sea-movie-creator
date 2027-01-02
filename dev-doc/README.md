@@ -53,3 +53,4 @@
 | 018 | エージェントハーネス高度化設計書（決定論バルク編集・軽量クエリ・選別＆キャッシュ監査・既読フォルダ保護） | Implemented | [`completed/018-agent-harness-bulk-edit-and-selective-audit.md`](completed/018-agent-harness-bulk-edit-and-selective-audit.md) |
 | 019 | AI 動画制作の品質改善（制作要件・絵コンテ・デザイン・下書き検査・Rust ツール） | In Progress | [`019-ai-movie-quality.md`](019-ai-movie-quality.md) |
 | 020 | 動画書き出し安定化・デバッグログ出力＆診断機能設計書 | Implemented | [`completed/020-export-stability-and-debug-logging.md`](completed/020-export-stability-and-debug-logging.md) |
+| 021 | AI 品質ゲート UX・一括クリップ削除・シェル実行＆フォント導入ツール設計書 | Draft | [`021-agent-quality-gate-shell-and-clip-deletion.md`](021-agent-quality-gate-shell-and-clip-deletion.md) |
